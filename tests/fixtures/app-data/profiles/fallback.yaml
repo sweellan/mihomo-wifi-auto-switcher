@@ -1,0 +1,19 @@
+mode: rule
+mixed-port: 7890
+proxies:
+  - name: FALLBACK_US_1
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: FALLBACK_EU_1
+    type: socks5
+    server: 198.51.100.20
+    port: 1080
+proxy-groups:
+  - name: FALLBACK_SELECTOR_GROUP
+    type: select
+    proxies:
+      - FALLBACK_US_1
+      - FALLBACK_EU_1
+rules:
+  - MATCH,FALLBACK_SELECTOR_GROUP

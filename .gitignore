@@ -1,0 +1,16 @@
+# Local policy: contains real Wi-Fi, profile, and node names.
+config/config.json
+
+# Local logs and generated runtime material.
+logs/
+runtime/
+*.log
+*.pid
+*.sock
+api-wrapper.yaml
+api-wrapper-manifest.json
+
+# macOS / editor noise.
+.DS_Store
+.idea/
+.vscode/

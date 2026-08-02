@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SWITCHER="${SCRIPT_DIR}/mihomo-wifi-switcher"
+COMMAND="status"
+CONFIG_FILE="${MIHOMO_WIFI_SWITCHER_CONFIG:-${REPO_DIR}/config/config.json}"
+LABEL="io.github.mihomo-wifi-auto-switcher"
+OUTPUT_FILE=""
+LIVE=0
+
+usage() {
+  printf '%s\n' \
+    "Usage:" \
+    "  manage-launch-agent render [--output PATH] [--config PATH]" \
+    "  manage-launch-agent install --live [--config PATH]" \
+    "  manage-launch-agent start --live [--config PATH]" \
+    "  manage-launch-agent stop --live [--config PATH]" \
+    "  manage-launch-agent status [--config PATH]" \
+    "  manage-launch-agent uninstall --live [--config PATH]" \
+    "  manage-launch-agent rollback --live [--config PATH]"
+}
+
+normalize_path() {
+  ruby -e 'puts File.expand_path(ARGV.fetch(0))' "$1"
+}
+
+json_error() {
+  local code="$1"
+  local detail="${2:-}"
+  /usr/bin/python3 - "${code}" "${detail}" <<'PY'
+import json
+import sys
+print(json.dumps({"status": "error", "error": sys.argv[1], "detail": sys.argv[2] or None}, separators=(",", ":")), file=sys.stderr)
+PY
+}
+
+require_live() {
+  [[ "${LIVE}" -eq 1 ]] || {
+    json_error "live_flag_required" "${COMMAND} changes launchd or live Mihomo state"
+    return 1
+  }
+}
+
+load_paths() {
+  command -v ruby >/dev/null 2>&1 || { printf '%s\n' "error=ruby_missing" >&2; return 1; }
+  command -v jq >/dev/null 2>&1 || { printf '%s\n' "error=jq_missing" >&2; return 1; }
+  [[ -x "/usr/bin/python3" ]] || { printf '%s\n' "error=python3_missing" >&2; return 1; }
+  CONFIG_FILE="$(normalize_path "${CONFIG_FILE}")"
+  [[ -f "${CONFIG_FILE}" ]] || { json_error "config_not_found"; return 1; }
+  SWITCHER="$(normalize_path "${SWITCHER}")"
+  [[ -x "${SWITCHER}" ]] || { json_error "switcher_not_executable"; return 1; }
+
+  local configured_app_data
+  local configured_runtime_dir
+  configured_app_data="$(jq -r '.runtime.app_data_dir // empty' "${CONFIG_FILE}")"
+  if [[ -n "${configured_app_data}" ]]; then
+    APP_DATA_DIR="$(normalize_path "${configured_app_data}")"
+  else
+    APP_DATA_DIR="${HOME}/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev"
+  fi
+  configured_runtime_dir="$(jq -r '.runtime.runtime_dir // empty' "${CONFIG_FILE}")"
+  if [[ -n "${configured_runtime_dir}" ]]; then
+    RUNTIME_DIR="$(normalize_path "${configured_runtime_dir}")"
+  else
+    RUNTIME_DIR="${APP_DATA_DIR}/mihomo-wifi-auto-switcher"
+  fi
+  case "${RUNTIME_DIR}/" in
+    "${APP_DATA_DIR}/"*) ;;
+    *) json_error "runtime_dir_outside_app_data"; return 1 ;;
+  esac
+  PLIST_PATH="${HOME}/Library/LaunchAgents/${LABEL}.plist"
+  DOMAIN="gui/$(id -u)"
+  SERVICE="${DOMAIN}/${LABEL}"
+  STDOUT_LOG="${RUNTIME_DIR}/launch-agent.stdout.log"
+  STDERR_LOG="${RUNTIME_DIR}/launch-agent.stderr.log"
+}
+
+render_plist() {
+  local target="${1:-}"
+  local path_value
+  path_value="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  if [[ -n "${target}" ]]; then
+    mkdir -p "$(dirname "${target}")"
+  fi
+  /usr/bin/python3 - "${target}" "${LABEL}" "${SWITCHER}" "${CONFIG_FILE}" "${REPO_DIR}" "${STDOUT_LOG}" "${STDERR_LOG}" "${path_value}" <<'PY'
+import os
+import plistlib
+import sys
+
+target, label, switcher, config, workdir, stdout_log, stderr_log, path_value = sys.argv[1:]
+payload = {
+    "Label": label,
+    "ProgramArguments": [switcher, "watch", "--live", "--config", config],
+    "WorkingDirectory": workdir,
+    "RunAtLoad": True,
+    "KeepAlive": True,
+    "ThrottleInterval": 10,
+    "ProcessType": "Background",
+    "EnvironmentVariables": {"PATH": path_value},
+    "StandardOutPath": stdout_log,
+    "StandardErrorPath": stderr_log,
+}
+data = plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=False)
+if target:
+    temporary = f"{target}.tmp.{os.getpid()}"
+    with open(temporary, "wb") as handle:
+        handle.write(data)
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, target)
+else:
+    sys.stdout.buffer.write(data)
+PY
+}
+
+service_loaded() {
+  launchctl print "${SERVICE}" >/dev/null 2>&1
+}
+
+print_status() {
+  local loaded=false
+  local state="not_loaded"
+  local pid=""
+  local installed=false
+  [[ -f "${PLIST_PATH}" ]] && installed=true
+  if service_loaded; then
+    loaded=true
+    local details
+    details="$(launchctl print "${SERVICE}" 2>/dev/null)"
+    state="$(printf '%s\n' "${details}" | awk -F'= ' '/^[[:space:]]*state = / {print $2; exit}')"
+    pid="$(printf '%s\n' "${details}" | awk -F'= ' '/^[[:space:]]*pid = / {print $2; exit}')"
+    [[ -n "${state}" ]] || state="loaded"
+  fi
+  jq -cn \
+    --arg label "${LABEL}" \
+    --arg plist "${PLIST_PATH}" \
+    --argjson installed "${installed}" \
+    --argjson loaded "${loaded}" \
+    --arg state "${state}" \
+    --arg pid "${pid}" \
+    '{label:$label,plist:$plist,installed:$installed,loaded:$loaded,state:$state,pid:(if $pid=="" then null else ($pid|tonumber) end)}'
+}
+
+install_agent() {
+  require_live || return 1
+  mkdir -p "${RUNTIME_DIR}" "$(dirname "${PLIST_PATH}")"
+  chmod 700 "${RUNTIME_DIR}" 2>/dev/null || true
+  if [[ -f "${PLIST_PATH}" ]]; then
+    mkdir -p "${RUNTIME_DIR}/launch-agent-backups"
+    cp -p "${PLIST_PATH}" "${RUNTIME_DIR}/launch-agent-backups/${LABEL}.$(date '+%Y%m%d%H%M%S').plist"
+  fi
+  render_plist "${PLIST_PATH}" || return 1
+  service_loaded && launchctl bootout "${SERVICE}" >/dev/null 2>&1 || true
+  launchctl bootstrap "${DOMAIN}" "${PLIST_PATH}" || return 1
+  print_status
+}
+
+start_agent() {
+  require_live || return 1
+  [[ -f "${PLIST_PATH}" ]] || { json_error "launch_agent_not_installed"; return 1; }
+  if service_loaded; then
+    launchctl kickstart -k "${SERVICE}" || return 1
+  else
+    launchctl bootstrap "${DOMAIN}" "${PLIST_PATH}" || return 1
+  fi
+  print_status
+}
+
+stop_agent() {
+  require_live || return 1
+  if service_loaded; then
+    launchctl bootout "${SERVICE}" || return 1
+  fi
+  print_status
+}
+
+uninstall_agent() {
+  require_live || return 1
+  service_loaded && launchctl bootout "${SERVICE}" >/dev/null 2>&1 || true
+  if [[ -f "${PLIST_PATH}" ]]; then
+    mkdir -p "${RUNTIME_DIR}/launch-agent-backups"
+    local backup_path="${RUNTIME_DIR}/launch-agent-backups/${LABEL}.uninstalled.$(date '+%Y%m%d%H%M%S').plist"
+    mv "${PLIST_PATH}" "${backup_path}"
+    jq -cn --arg backup "${backup_path}" '{status:"uninstalled",recoverable_backup:$backup}'
+  else
+    jq -cn '{status:"already_uninstalled",recoverable_backup:null}'
+  fi
+}
+
+rollback_agent() {
+  require_live || return 1
+  service_loaded && launchctl bootout "${SERVICE}" >/dev/null 2>&1 || true
+  "${SWITCHER}" rollback --live --config "${CONFIG_FILE}"
+}
+
+if [[ $# -gt 0 && "${1}" != --* ]]; then
+  COMMAND="$1"
+  shift
+fi
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config)
+      [[ $# -ge 2 && -n "${2}" ]] || { printf '%s\n' "error=missing_config_value" >&2; exit 2; }
+      CONFIG_FILE="$2"
+      shift 2
+      ;;
+    --output)
+      [[ $# -ge 2 && -n "${2}" ]] || { printf '%s\n' "error=missing_output_value" >&2; exit 2; }
+      OUTPUT_FILE="$2"
+      shift 2
+      ;;
+    --live)
+      LIVE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf '%s\n' "error=unknown_argument value=$1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+load_paths || exit 1
+
+case "${COMMAND}" in
+  render)
+    if [[ -n "${OUTPUT_FILE}" ]]; then
+      OUTPUT_FILE="$(normalize_path "${OUTPUT_FILE}")"
+    fi
+    render_plist "${OUTPUT_FILE}"
+    ;;
+  install) install_agent ;;
+  start) start_agent ;;
+  stop) stop_agent ;;
+  status) print_status ;;
+  uninstall) uninstall_agent ;;
+  rollback) rollback_agent ;;
+  *)
+    json_error "unknown_command" "${COMMAND}"
+    usage >&2
+    exit 2
+    ;;
+esac

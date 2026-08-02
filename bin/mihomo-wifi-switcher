@@ -1,0 +1,861 @@
+#!/usr/bin/env bash
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+BUILDER="${SCRIPT_DIR}/build-runtime-config.rb"
+
+COMMAND="status"
+CONFIG_FILE="${MIHOMO_WIFI_SWITCHER_CONFIG:-${REPO_DIR}/config/config.json}"
+SSID_OVERRIDE=""
+LIVE=0
+WATCH_LOCK_HELD=0
+
+usage() {
+  printf '%s\n' \
+    "Mihomo Wi-Fi Auto Switcher" \
+    "" \
+    "Usage:" \
+    "  mihomo-wifi-switcher dry-run [--ssid SSID] [--config PATH]" \
+    "  mihomo-wifi-switcher identity [--ssid SSID] [--config PATH]" \
+    "  mihomo-wifi-switcher prepare [--live] [--config PATH]" \
+    "  mihomo-wifi-switcher status [--ssid SSID] [--config PATH]" \
+    "  mihomo-wifi-switcher health [--ssid SSID] [--config PATH]" \
+    "  mihomo-wifi-switcher apply [--ssid SSID] --live [--config PATH]" \
+    "  mihomo-wifi-switcher watch --live [--config PATH]" \
+    "  mihomo-wifi-switcher rollback --live [--config PATH]" \
+    "" \
+    "Live Mihomo changes and rollback always require --live."
+}
+
+json_error() {
+  local code="$1"
+  local detail="${2:-}"
+  jq -cn --arg code "${code}" --arg detail "${detail}" \
+    '{status:"error",error:$code,detail:(if $detail=="" then null else $detail end)}' >&2
+}
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || {
+    json_error "dependency_missing" "$1"
+    return 1
+  }
+}
+
+normalize_path() {
+  ruby -e 'puts File.expand_path(ARGV.fetch(0))' "$1"
+}
+
+cfg_required() {
+  jq -er "$1 | select(. != null and . != \"\")" "${CONFIG_FILE}"
+}
+
+cfg_optional() {
+  jq -r "$1 // empty" "${CONFIG_FILE}"
+}
+
+load_config() {
+  require_command jq || return 1
+  require_command ruby || return 1
+  require_command curl || return 1
+
+  CONFIG_FILE="$(normalize_path "${CONFIG_FILE}")"
+  [[ -f "${CONFIG_FILE}" ]] || {
+    json_error "config_not_found" "Copy config/config.example.json to config/config.json"
+    return 1
+  }
+  jq -e 'type == "object"' "${CONFIG_FILE}" >/dev/null 2>&1 || {
+    json_error "invalid_config_json"
+    return 1
+  }
+
+  PRIMARY_SSID="$(cfg_required '.network.primary_ssid')" || return 1
+  PRIMARY_PROFILE="$(cfg_required '.profiles.primary.name')" || return 1
+  PRIMARY_SELECTOR_GROUP="$(cfg_required '.profiles.primary.selector_group')" || return 1
+  PRIMARY_NODE="$(cfg_required '.profiles.primary.pinned_node')" || return 1
+  FALLBACK_PROFILE="$(cfg_required '.profiles.fallback.name')" || return 1
+  FALLBACK_PATTERN="$(cfg_required '.profiles.fallback.candidate_name_pattern')" || return 1
+  ACTIVE_GROUP="$(cfg_required '.groups.active')" || return 1
+  PRIMARY_GROUP="$(cfg_required '.groups.primary')" || return 1
+  FALLBACK_GROUP="$(cfg_required '.groups.fallback')" || return 1
+
+  local configured_app_data
+  local configured_runtime_dir
+  local configured_log_file
+  local configured_core_bin
+  configured_app_data="$(cfg_optional '.runtime.app_data_dir')"
+  if [[ -n "${configured_app_data}" ]]; then
+    APP_DATA_DIR="$(normalize_path "${configured_app_data}")"
+  else
+    APP_DATA_DIR="${HOME}/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev"
+  fi
+  configured_runtime_dir="$(cfg_optional '.runtime.runtime_dir')"
+  if [[ -n "${configured_runtime_dir}" ]]; then
+    RUNTIME_DIR="$(normalize_path "${configured_runtime_dir}")"
+  else
+    RUNTIME_DIR="${APP_DATA_DIR}/mihomo-wifi-auto-switcher"
+  fi
+  case "${RUNTIME_DIR}/" in
+    "${APP_DATA_DIR}/"*) ;;
+    *)
+      json_error "runtime_dir_outside_app_data" "Mihomo only accepts runtime files under its allowed application-data path"
+      return 1
+      ;;
+  esac
+
+  MIHOMO_SOCKET="$(cfg_optional '.runtime.mihomo_socket')"
+  [[ -n "${MIHOMO_SOCKET}" ]] || MIHOMO_SOCKET="/tmp/verge/verge-mihomo.sock"
+  configured_log_file="$(cfg_optional '.runtime.log_file')"
+  LOG_FILE="${configured_log_file:-${RUNTIME_DIR}/events.jsonl}"
+  RUNTIME_CONFIG="${RUNTIME_DIR}/runtime-config.yaml"
+  RUNTIME_MANIFEST="${RUNTIME_DIR}/runtime-manifest.json"
+  ORIGINAL_CONFIG="${APP_DATA_DIR}/clash-verge.yaml"
+  WATCH_LOCK_DIR="${RUNTIME_DIR}/watch.lock"
+
+  configured_core_bin="$(cfg_optional '.runtime.core_binary')"
+  if [[ -n "${configured_core_bin}" ]]; then
+    CORE_BIN="$(normalize_path "${configured_core_bin}")"
+  elif [[ -x "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo" ]]; then
+    CORE_BIN="/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo"
+  elif [[ -x "/Applications/Clash Verge Rev.app/Contents/MacOS/verge-mihomo" ]]; then
+    CORE_BIN="/Applications/Clash Verge Rev.app/Contents/MacOS/verge-mihomo"
+  else
+    CORE_BIN=""
+  fi
+
+  PROBE_URL="$(cfg_required '.probe.url')" || return 1
+  PROBE_TIMEOUT_MS="$(cfg_required '.probe.timeout_ms')" || return 1
+  PROXY_HOST="$(cfg_optional '.probe.proxy_host')"
+  [[ -n "${PROXY_HOST}" ]] || PROXY_HOST="127.0.0.1"
+  REQUIRE_HTTP_204="$(jq -r 'if .probe | has("require_http_204") then .probe.require_http_204 else true end' "${CONFIG_FILE}")"
+  POLL_SECONDS="$(cfg_required '.watch.poll_seconds')" || return 1
+  SETTLE_SECONDS="$(cfg_required '.watch.settle_seconds')" || return 1
+  FAILURE_COOLDOWN_SECONDS="$(cfg_required '.watch.failure_cooldown_seconds')" || return 1
+  READY_RETRY_SECONDS="$(jq -r '.watch.ready_retry_seconds // 2' "${CONFIG_FILE}")"
+  READY_TIMEOUT_SECONDS="$(jq -r '.watch.ready_timeout_seconds // 90' "${CONFIG_FILE}")"
+  INCLUDE_NODE_NAMES="$(jq -r '.logging.include_node_names // false' "${CONFIG_FILE}")"
+  IDENTITY_SCRIPT="$(cfg_optional '.network.identity_script')"
+}
+
+now_iso() {
+  date '+%Y-%m-%dT%H:%M:%S%z'
+}
+
+append_event() {
+  local payload="$1"
+  mkdir -p "${RUNTIME_DIR}"
+  chmod 700 "${RUNTIME_DIR}" 2>/dev/null || true
+  printf '%s\n' "${payload}" >>"${LOG_FILE}"
+  chmod 600 "${LOG_FILE}" 2>/dev/null || true
+}
+
+valid_ssid() {
+  local value="$1"
+  [[ -n "${value}" ]] || return 1
+  case "${value}" in
+    "<redacted>"|"<unknown>"|"(null)"|"null"|"unknown"|"Unknown"|"You are not associated"*) return 1 ;;
+  esac
+  [[ "${value}" != *$'\n'* && "${value}" != *$'\r'* ]]
+}
+
+wifi_device() {
+  /usr/sbin/networksetup -listallhardwareports 2>/dev/null | awk '
+    /^Hardware Port: (Wi-Fi|AirPort)$/ { wanted=1; next }
+    wanted && /^Device: / { sub(/^Device: /, ""); print; exit }
+  '
+}
+
+read_ssid_from_system() {
+  local device
+  local output
+  device="$(wifi_device)"
+  [[ -n "${device}" ]] || return 1
+  output="$(/usr/sbin/networksetup -getairportnetwork "${device}" 2>/dev/null)" || return 1
+  printf '%s\n' "${output}" | sed -E 's/^[^:]+:[[:space:]]*//'
+}
+
+read_ssid_from_script() {
+  local output
+  [[ -n "${IDENTITY_SCRIPT}" ]] || return 1
+  [[ "${IDENTITY_SCRIPT}" = /* && -x "${IDENTITY_SCRIPT}" ]] || {
+    json_error "identity_script_invalid" "identity_script must be an absolute executable path"
+    return 1
+  }
+  output="$("${IDENTITY_SCRIPT}")" || return 1
+  if jq -e 'type == "object" and (.ssid | type == "string")' >/dev/null 2>&1 <<<"${output}"; then
+    jq -r '.ssid' <<<"${output}"
+  else
+    printf '%s\n' "${output}" | sed -n '1p'
+  fi
+}
+
+identity_internal() {
+  local ssid
+  local source
+  if [[ -n "${SSID_OVERRIDE}" ]]; then
+    ssid="${SSID_OVERRIDE}"
+    source="override"
+  elif [[ -n "${IDENTITY_SCRIPT}" ]]; then
+    ssid="$(read_ssid_from_script)" || return 1
+    source="identity_script"
+  else
+    ssid="$(read_ssid_from_system)" || return 1
+    source="networksetup"
+  fi
+  valid_ssid "${ssid}" || return 1
+
+  local classification="other"
+  [[ "${ssid}" == "${PRIMARY_SSID}" ]] && classification="primary"
+  local token
+  token="$(printf '%s' "${ssid}" | shasum -a 256 | awk '{print $1}')"
+  jq -cn \
+    --arg ssid "${ssid}" \
+    --arg source "${source}" \
+    --arg classification "${classification}" \
+    --arg token "${token}" \
+    '{resolved:true,ssid:$ssid,source:$source,classification:$classification,token:$token}'
+}
+
+identity_public() {
+  local identity
+  if ! identity="$(identity_internal)"; then
+    jq -cn '{resolved:false,classification:null,source:null,fail_closed:true}'
+    return 1
+  fi
+  jq -c 'del(.ssid,.token)' <<<"${identity}"
+}
+
+dry_run() {
+  local identity
+  identity="$(identity_internal)" || {
+    json_error "network_identity_unresolved" "Empty, redacted, or unreadable SSIDs fail closed"
+    return 1
+  }
+  if [[ "$(jq -r '.classification' <<<"${identity}")" == "primary" ]]; then
+    jq -cn \
+      --arg source "$(jq -r '.source' <<<"${identity}")" \
+      --arg profile "${PRIMARY_PROFILE}" \
+      --arg group "${PRIMARY_GROUP}" \
+      --arg node "${PRIMARY_NODE}" \
+      '{status:"dry-run",identity:{resolved:true,classification:"primary",source:$source},plan:{profile:$profile,branch_group:$group,node_strategy:"pinned",target_node:$node},mutation:false}'
+  else
+    jq -cn \
+      --arg source "$(jq -r '.source' <<<"${identity}")" \
+      --arg profile "${FALLBACK_PROFILE}" \
+      --arg group "${FALLBACK_GROUP}" \
+      --arg pattern "${FALLBACK_PATTERN}" \
+      '{status:"dry-run",identity:{resolved:true,classification:"other",source:$source},plan:{profile:$profile,branch_group:$group,node_strategy:"fastest_reachable",candidate_name_pattern:$pattern},mutation:false}'
+  fi
+}
+
+uri_encode() {
+  jq -nr --arg value "$1" '$value|@uri'
+}
+
+mihomo_get() {
+  curl --silent --show-error --fail-with-body \
+    --unix-socket "${MIHOMO_SOCKET}" \
+    "http://localhost$1"
+}
+
+runtime_ready() {
+  [[ -S "${MIHOMO_SOCKET}" ]] || return 1
+  mihomo_get "/version" >/dev/null 2>&1
+}
+
+wait_for_runtime() {
+  local deadline=$(( $(date +%s) + READY_TIMEOUT_SECONDS ))
+  while (( $(date +%s) <= deadline )); do
+    runtime_ready && return 0
+    sleep "${READY_RETRY_SECONDS}"
+  done
+  json_error "mihomo_not_ready" "socket or API did not become ready within ${READY_TIMEOUT_SECONDS}s"
+  return 1
+}
+
+all_proxies_json() {
+  mihomo_get "/proxies"
+}
+
+group_json() {
+  local group="$1"
+  all_proxies_json | jq -ce --arg group "${group}" '.proxies[$group] // error("group not found")'
+}
+
+group_now() {
+  group_json "$1" | jq -er '.now'
+}
+
+select_node() {
+  local group="$1"
+  local node="$2"
+  local group_uri
+  local body
+  group_uri="$(uri_encode "${group}")"
+  body="$(jq -cn --arg name "${node}" '{name:$name}')"
+  curl --silent --show-error --fail-with-body \
+    --unix-socket "${MIHOMO_SOCKET}" \
+    -X PUT \
+    -H 'Content-Type: application/json' \
+    --data "${body}" \
+    "http://localhost/proxies/${group_uri}" >/dev/null
+}
+
+probe_node_json() {
+  local node="$1"
+  local node_uri
+  local test_uri
+  node_uri="$(uri_encode "${node}")"
+  test_uri="$(uri_encode "${PROBE_URL}")"
+  mihomo_get "/proxies/${node_uri}/delay?timeout=${PROBE_TIMEOUT_MS}&url=${test_uri}" |
+    jq -ce --arg name "${node}" '
+      if (.delay | type) == "number" and .delay > 0
+      then {name:$name,delay_ms:.delay}
+      else error("delay probe failed")
+      end
+    '
+}
+
+wrapper_loaded() {
+  group_json "${ACTIVE_GROUP}" >/dev/null 2>&1
+}
+
+wrapper_stale() {
+  [[ -f "${RUNTIME_MANIFEST}" ]] || return 0
+  ruby -rjson -e '
+    manifest = JSON.parse(File.read(ARGV.fetch(0)))
+    stale = Array(manifest["source_files"]).any? do |entry|
+      path = entry["path"].to_s
+      !File.file?(path) || File.mtime(path).to_i > entry["mtime_epoch"].to_i
+    end
+    exit(stale ? 0 : 1)
+  ' "${RUNTIME_MANIFEST}"
+}
+
+build_runtime() {
+  ruby "${BUILDER}" --config "${CONFIG_FILE}"
+}
+
+validate_runtime() {
+  [[ -n "${CORE_BIN}" && -x "${CORE_BIN}" ]] || {
+    json_error "mihomo_core_not_found" "Set runtime.core_binary in config/config.json"
+    return 1
+  }
+  [[ -f "${RUNTIME_CONFIG}" ]] || {
+    json_error "runtime_config_not_found" "Run prepare first"
+    return 1
+  }
+  "${CORE_BIN}" -t -d "${APP_DATA_DIR}" -f "${RUNTIME_CONFIG}" >/dev/null
+}
+
+load_config_path() {
+  local path="$1"
+  [[ "${LIVE}" -eq 1 ]] || {
+    json_error "live_flag_required" "loading a Mihomo configuration requires --live"
+    return 1
+  }
+  local body
+  body="$(jq -cn --arg path "${path}" '{path:$path}')"
+  curl --silent --show-error --fail-with-body \
+    --unix-socket "${MIHOMO_SOCKET}" \
+    -X PUT \
+    -H 'Content-Type: application/json' \
+    --data "${body}" \
+    'http://localhost/configs?force=true' >/dev/null
+}
+
+reload_runtime() {
+  local attempt
+  load_config_path "${RUNTIME_CONFIG}" || return 1
+  attempt=0
+  while (( attempt < 40 )); do
+    wrapper_loaded && return 0
+    attempt=$((attempt + 1))
+    sleep 0.25
+  done
+  json_error "runtime_reload_timeout"
+  return 1
+}
+
+ensure_wrapper_loaded() {
+  if wrapper_loaded && ! wrapper_stale; then
+    return 0
+  fi
+  build_runtime >/dev/null || return 1
+  validate_runtime || return 1
+  reload_runtime
+}
+
+best_fallback_node_json() {
+  local candidates
+  local probe_dir
+  local index=0
+  local node
+  local result
+  candidates="$(group_json "${FALLBACK_GROUP}" | jq -r '.all[]')" || return 1
+  [[ -n "${candidates}" ]] || {
+    json_error "no_fallback_candidates"
+    return 1
+  }
+
+  probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/mihomo-wifi-probe.XXXXXX")" || return 1
+  while IFS= read -r node; do
+    index=$((index + 1))
+    (
+      probe_node_json "${node}" >"${probe_dir}/${index}.json" 2>/dev/null || true
+    ) &
+  done <<<"${candidates}"
+  wait
+
+  result="$(jq -sc 'sort_by(.delay_ms) | .[0] // empty' "${probe_dir}"/*.json 2>/dev/null || true)"
+  case "${probe_dir}" in
+    "${TMPDIR:-/tmp}"/mihomo-wifi-probe.*) rm -rf -- "${probe_dir}" ;;
+  esac
+  [[ -n "${result}" && "${result}" != "null" ]] || {
+    json_error "no_reachable_fallback_candidates"
+    return 1
+  }
+  printf '%s\n' "${result}"
+}
+
+proxy_http_probe_json() {
+  if [[ "${REQUIRE_HTTP_204}" != "true" ]]; then
+    jq -cn '{required:false,status:"skipped"}'
+    return 0
+  fi
+  [[ -f "${RUNTIME_MANIFEST}" ]] || return 1
+  local mixed_port
+  local timeout_seconds
+  local http_code
+  mixed_port="$(jq -er '.mixed_port | select(type == "number" or type == "string")' "${RUNTIME_MANIFEST}")" || {
+    json_error "mixed_port_unavailable"
+    return 1
+  }
+  timeout_seconds=$(( (PROBE_TIMEOUT_MS + 999) / 1000 ))
+  http_code="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+    --max-time "${timeout_seconds}" \
+    --proxy "http://${PROXY_HOST}:${mixed_port}" \
+    "${PROBE_URL}")" || return 1
+  [[ "${http_code}" == "204" ]] || {
+    json_error "proxy_http_probe_failed" "HTTP ${http_code}"
+    return 1
+  }
+  jq -cn --argjson port "${mixed_port}" '{required:true,status:"passed",http_status:204,proxy_port:$port}'
+}
+
+event_for_apply() {
+  local classification="$1"
+  local node="$2"
+  local delay_ms="$3"
+  local logical_branch="fallback"
+  [[ "${classification}" == "primary" ]] && logical_branch="primary"
+  if [[ "${INCLUDE_NODE_NAMES}" == "true" ]]; then
+    jq -cn --arg timestamp "$(now_iso)" --arg classification "${classification}" \
+      --arg branch "${logical_branch}" --arg node "${node}" --argjson delay_ms "${delay_ms}" \
+      '{timestamp:$timestamp,event:"reconciled",status:"success",network_class:$classification,branch:$branch,node:$node,delay_ms:$delay_ms}'
+  else
+    jq -cn --arg timestamp "$(now_iso)" --arg classification "${classification}" \
+      --arg branch "${logical_branch}" --argjson delay_ms "${delay_ms}" \
+      '{timestamp:$timestamp,event:"reconciled",status:"success",network_class:$classification,branch:$branch,delay_ms:$delay_ms}'
+  fi
+}
+
+restore_selections() {
+  local active="$1"
+  local primary="$2"
+  local fallback="$3"
+  [[ -n "${primary}" ]] && select_node "${PRIMARY_GROUP}" "${primary}" >/dev/null 2>&1 || true
+  [[ -n "${fallback}" ]] && select_node "${FALLBACK_GROUP}" "${fallback}" >/dev/null 2>&1 || true
+  [[ -n "${active}" ]] && select_node "${ACTIVE_GROUP}" "${active}" >/dev/null 2>&1 || true
+}
+
+apply_internal() {
+  local identity="${1:-}"
+  [[ "${LIVE}" -eq 1 ]] || {
+    json_error "live_flag_required" "apply requires --live"
+    return 1
+  }
+  [[ -n "${identity}" ]] || identity="$(identity_internal)" || {
+    json_error "network_identity_unresolved" "No fallback is applied when SSID identity is unavailable"
+    return 1
+  }
+
+  ensure_wrapper_loaded || return 1
+
+  local classification
+  local branch_group
+  local target_node
+  local best
+  local before_active
+  local before_primary
+  local before_fallback
+  local delay
+  local http_probe
+  classification="$(jq -r '.classification' <<<"${identity}")"
+  before_active="$(group_now "${ACTIVE_GROUP}" 2>/dev/null || true)"
+  before_primary="$(group_now "${PRIMARY_GROUP}" 2>/dev/null || true)"
+  before_fallback="$(group_now "${FALLBACK_GROUP}" 2>/dev/null || true)"
+
+  if [[ "${classification}" == "primary" ]]; then
+    branch_group="${PRIMARY_GROUP}"
+    target_node="${PRIMARY_NODE}"
+    probe_node_json "${target_node}" >/dev/null || return 1
+    select_node "${PRIMARY_GROUP}" "${target_node}" || {
+      restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+      return 1
+    }
+  else
+    branch_group="${FALLBACK_GROUP}"
+    best="$(best_fallback_node_json)" || return 1
+    target_node="$(jq -r '.name' <<<"${best}")"
+    select_node "${FALLBACK_GROUP}" "${target_node}" || {
+      restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+      return 1
+    }
+  fi
+
+  if ! select_node "${ACTIVE_GROUP}" "${branch_group}"; then
+    restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+    json_error "active_group_selection_failed"
+    return 1
+  fi
+
+  [[ "$(group_now "${ACTIVE_GROUP}")" == "${branch_group}" ]] || {
+    restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+    json_error "active_branch_readback_mismatch"
+    return 1
+  }
+  [[ "$(group_now "${branch_group}")" == "${target_node}" ]] || {
+    restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+    json_error "branch_node_readback_mismatch"
+    return 1
+  }
+  delay="$(probe_node_json "${target_node}")" || {
+    restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+    return 1
+  }
+  http_probe="$(proxy_http_probe_json)" || {
+    restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+    return 1
+  }
+  append_event "$(event_for_apply "${classification}" "${target_node}" "$(jq -r '.delay_ms' <<<"${delay}")")"
+
+  jq -cn \
+    --arg status "applied" \
+    --arg classification "${classification}" \
+    --arg profile "$([[ "${classification}" == "primary" ]] && printf '%s' "${PRIMARY_PROFILE}" || printf '%s' "${FALLBACK_PROFILE}")" \
+    --arg branch "${branch_group}" \
+    --arg node "${target_node}" \
+    --argjson probe "${delay}" \
+    --argjson http_probe "${http_probe}" \
+    '{status:$status,network_class:$classification,logical_profile:$profile,selected_branch:$branch,selected_node:$node,delay_probe:$probe,http_probe:$http_probe,readback:"passed"}'
+}
+
+status_json() {
+  local identity="null"
+  local identity_resolved=false
+  local loaded=false
+  local active_now=""
+  local primary_now=""
+  local fallback_now=""
+  if identity="$(identity_internal 2>/dev/null)"; then
+    identity_resolved=true
+  fi
+  if runtime_ready && wrapper_loaded; then
+    loaded=true
+    active_now="$(group_now "${ACTIVE_GROUP}" 2>/dev/null || true)"
+    primary_now="$(group_now "${PRIMARY_GROUP}" 2>/dev/null || true)"
+    fallback_now="$(group_now "${FALLBACK_GROUP}" 2>/dev/null || true)"
+  fi
+
+  jq -cn \
+    --argjson identity_resolved "${identity_resolved}" \
+    --argjson identity "${identity}" \
+    --argjson runtime_ready "$([[ -S "${MIHOMO_SOCKET}" ]] && runtime_ready && printf true || printf false)" \
+    --argjson wrapper_loaded "${loaded}" \
+    --arg active_group "${ACTIVE_GROUP}" \
+    --arg active_now "${active_now}" \
+    --arg primary_now "${primary_now}" \
+    --arg fallback_now "${fallback_now}" \
+    '{network_identity:{resolved:$identity_resolved,classification:(if $identity_resolved then $identity.classification else null end),source:(if $identity_resolved then $identity.source else null end),fail_closed:($identity_resolved|not)},mihomo_ready:$runtime_ready,wrapper_loaded:$wrapper_loaded,active_group:$active_group,selected_branch:(if $active_now=="" then null else $active_now end),primary_node:(if $primary_now=="" then null else $primary_now end),fallback_node:(if $fallback_now=="" then null else $fallback_now end)}'
+}
+
+health_json() {
+  local identity
+  local expected_branch
+  local actual_branch
+  local actual_node
+  local delay
+  local http_probe
+  identity="$(identity_internal)" || {
+    jq -cn '{healthy:false,status:"failed",reason:"network_identity_unresolved",fail_closed:true}'
+    return 1
+  }
+  runtime_ready || {
+    jq -cn '{healthy:false,status:"failed",reason:"mihomo_not_ready"}'
+    return 1
+  }
+  wrapper_loaded || {
+    jq -cn '{healthy:false,status:"failed",reason:"runtime_wrapper_not_loaded"}'
+    return 1
+  }
+
+  if [[ "$(jq -r '.classification' <<<"${identity}")" == "primary" ]]; then
+    expected_branch="${PRIMARY_GROUP}"
+  else
+    expected_branch="${FALLBACK_GROUP}"
+  fi
+  actual_branch="$(group_now "${ACTIVE_GROUP}" 2>/dev/null || true)"
+  [[ "${actual_branch}" == "${expected_branch}" ]] || {
+    jq -cn --arg expected "${expected_branch}" --arg actual "${actual_branch}" \
+      '{healthy:false,status:"failed",reason:"active_branch_mismatch",expected_branch:$expected,actual_branch:$actual}'
+    return 1
+  }
+  actual_node="$(group_now "${actual_branch}" 2>/dev/null || true)"
+  [[ -n "${actual_node}" ]] || {
+    jq -cn '{healthy:false,status:"failed",reason:"selected_node_unavailable"}'
+    return 1
+  }
+  if [[ "${expected_branch}" == "${PRIMARY_GROUP}" && "${actual_node}" != "${PRIMARY_NODE}" ]]; then
+    jq -cn --arg expected "${PRIMARY_NODE}" --arg actual "${actual_node}" \
+      '{healthy:false,status:"failed",reason:"primary_node_mismatch",expected_node:$expected,actual_node:$actual}'
+    return 1
+  fi
+  group_json "${actual_branch}" | jq -e --arg node "${actual_node}" '.all | index($node) != null' >/dev/null || {
+    jq -cn '{healthy:false,status:"failed",reason:"selected_node_not_in_branch"}'
+    return 1
+  }
+  delay="$(probe_node_json "${actual_node}")" || {
+    jq -cn '{healthy:false,status:"failed",reason:"delay_probe_failed"}'
+    return 1
+  }
+  http_probe="$(proxy_http_probe_json)" || {
+    jq -cn '{healthy:false,status:"failed",reason:"proxy_http_probe_failed"}'
+    return 1
+  }
+  jq -cn \
+    --arg classification "$(jq -r '.classification' <<<"${identity}")" \
+    --arg branch "${actual_branch}" \
+    --arg node "${actual_node}" \
+    --argjson delay "${delay}" \
+    --argjson http_probe "${http_probe}" \
+    '{healthy:true,status:"passed",network_class:$classification,actual_branch:$branch,actual_node:$node,delay_probe:$delay,http_probe:$http_probe}'
+}
+
+watch_needs_reconcile() {
+  local classification="$1"
+  runtime_ready || return 0
+  wrapper_loaded || return 0
+  wrapper_stale && return 0
+  local expected_branch
+  local actual_branch
+  local actual_node
+  if [[ "${classification}" == "primary" ]]; then
+    expected_branch="${PRIMARY_GROUP}"
+  else
+    expected_branch="${FALLBACK_GROUP}"
+  fi
+  actual_branch="$(group_now "${ACTIVE_GROUP}" 2>/dev/null || true)"
+  [[ "${actual_branch}" == "${expected_branch}" ]] || return 0
+  actual_node="$(group_now "${expected_branch}" 2>/dev/null || true)"
+  [[ -n "${actual_node}" ]] || return 0
+  if [[ "${classification}" == "primary" && "${actual_node}" != "${PRIMARY_NODE}" ]]; then
+    return 0
+  fi
+  group_json "${expected_branch}" | jq -e --arg node "${actual_node}" '.all | index($node) != null' >/dev/null || return 0
+  return 1
+}
+
+release_watch_lock() {
+  if [[ "${WATCH_LOCK_HELD}" -eq 1 && -d "${WATCH_LOCK_DIR}" ]]; then
+    rm -f -- "${WATCH_LOCK_DIR}/pid"
+    rmdir "${WATCH_LOCK_DIR}" 2>/dev/null || true
+  fi
+}
+
+stop_watch() {
+  release_watch_lock
+  trap - EXIT INT TERM
+  exit 0
+}
+
+acquire_watch_lock() {
+  mkdir -p "${RUNTIME_DIR}"
+  chmod 700 "${RUNTIME_DIR}" 2>/dev/null || true
+  if mkdir "${WATCH_LOCK_DIR}" 2>/dev/null; then
+    printf '%s\n' "$$" >"${WATCH_LOCK_DIR}/pid"
+    WATCH_LOCK_HELD=1
+    trap release_watch_lock EXIT
+    trap stop_watch INT TERM
+    return 0
+  fi
+  local existing_pid=""
+  [[ -f "${WATCH_LOCK_DIR}/pid" ]] && existing_pid="$(sed -n '1p' "${WATCH_LOCK_DIR}/pid")"
+  if [[ "${existing_pid}" =~ ^[0-9]+$ ]] && kill -0 "${existing_pid}" 2>/dev/null; then
+    json_error "watcher_already_running" "pid=${existing_pid}"
+    return 1
+  fi
+  rm -f -- "${WATCH_LOCK_DIR}/pid" 2>/dev/null || true
+  rmdir "${WATCH_LOCK_DIR}" 2>/dev/null || true
+  mkdir "${WATCH_LOCK_DIR}" || return 1
+  printf '%s\n' "$$" >"${WATCH_LOCK_DIR}/pid"
+  WATCH_LOCK_HELD=1
+  trap release_watch_lock EXIT
+  trap stop_watch INT TERM
+}
+
+watch_loop() {
+  [[ "${LIVE}" -eq 1 ]] || {
+    json_error "live_flag_required" "watch requires --live"
+    return 1
+  }
+  acquire_watch_lock || return 1
+  append_event "$(jq -cn --arg timestamp "$(now_iso)" '{timestamp:$timestamp,event:"watch_started",status:"running"}')"
+
+  local last_token=""
+  local wait_state=""
+  local identity
+  local token
+  local classification
+  local result
+  while true; do
+    if ! identity="$(identity_internal 2>/dev/null)"; then
+      if [[ "${wait_state}" != "identity_unresolved" ]]; then
+        append_event "$(jq -cn --arg timestamp "$(now_iso)" '{timestamp:$timestamp,event:"identity_unresolved",status:"waiting",fail_closed:true}')"
+        wait_state="identity_unresolved"
+      fi
+      sleep "${POLL_SECONDS}"
+      continue
+    fi
+    if ! runtime_ready; then
+      if [[ "${wait_state}" != "mihomo_not_ready" ]]; then
+        append_event "$(jq -cn --arg timestamp "$(now_iso)" '{timestamp:$timestamp,event:"mihomo_not_ready",status:"waiting"}')"
+        wait_state="mihomo_not_ready"
+      fi
+      sleep "${READY_RETRY_SECONDS}"
+      continue
+    fi
+    wait_state="ready"
+    token="$(jq -r '.token' <<<"${identity}")"
+    classification="$(jq -r '.classification' <<<"${identity}")"
+    if [[ "${token}" != "${last_token}" ]] || watch_needs_reconcile "${classification}"; then
+      if [[ "${token}" != "${last_token}" ]]; then
+        sleep "${SETTLE_SECONDS}"
+        identity="$(identity_internal 2>/dev/null)" || {
+          sleep "${POLL_SECONDS}"
+          continue
+        }
+        token="$(jq -r '.token' <<<"${identity}")"
+      fi
+      if result="$(apply_internal "${identity}" 2>/dev/null)"; then
+        last_token="${token}"
+      else
+        append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg classification "${classification}" '{timestamp:$timestamp,event:"reconcile_failed",status:"cooldown",network_class:$classification}')"
+        sleep "${FAILURE_COOLDOWN_SECONDS}"
+        continue
+      fi
+    fi
+    sleep "${POLL_SECONDS}"
+  done
+}
+
+rollback_runtime() {
+  [[ "${LIVE}" -eq 1 ]] || {
+    json_error "live_flag_required" "rollback requires --live"
+    return 1
+  }
+  [[ -f "${ORIGINAL_CONFIG}" ]] || {
+    json_error "original_config_not_found"
+    return 1
+  }
+  wait_for_runtime || return 1
+  load_config_path "${ORIGINAL_CONFIG}" || return 1
+  local attempt=0
+  while (( attempt < 40 )); do
+    if group_json "${PRIMARY_SELECTOR_GROUP}" >/dev/null 2>&1; then
+      select_node "${PRIMARY_SELECTOR_GROUP}" "${PRIMARY_NODE}" || return 1
+      [[ "$(group_now "${PRIMARY_SELECTOR_GROUP}")" == "${PRIMARY_NODE}" ]] || return 1
+      append_event "$(jq -cn --arg timestamp "$(now_iso)" '{timestamp:$timestamp,event:"rollback_completed",status:"success"}')"
+      jq -cn '{status:"rolled_back",original_config_loaded:true,selector_readback:"passed"}'
+      return 0
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.25
+  done
+  json_error "original_config_reload_timeout"
+  return 1
+}
+
+if [[ $# -gt 0 && "${1}" != --* ]]; then
+  COMMAND="$1"
+  shift
+fi
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config)
+      [[ $# -ge 2 && -n "${2}" ]] || { printf '%s\n' "error=missing_config_value" >&2; exit 2; }
+      CONFIG_FILE="$2"
+      shift 2
+      ;;
+    --ssid)
+      [[ $# -ge 2 && -n "${2}" ]] || { printf '%s\n' "error=missing_ssid_value" >&2; exit 2; }
+      SSID_OVERRIDE="$2"
+      shift 2
+      ;;
+    --live)
+      LIVE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf '%s\n' "error=unknown_argument value=$1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+load_config || exit 1
+
+case "${COMMAND}" in
+  dry-run)
+    dry_run
+    ;;
+  identity)
+    identity_public
+    ;;
+  prepare)
+    build_runtime >/dev/null || exit 1
+    validate_runtime || exit 1
+    if [[ "${LIVE}" -eq 1 ]]; then
+      wait_for_runtime || exit 1
+      reload_runtime || exit 1
+    fi
+    jq -c '{status:"prepared",runtime_config:.runtime_config,fallback_candidate_count:.fallback_profile.candidate_count,rewritten_proxy_rules:.rewritten_proxy_rules}' "${RUNTIME_MANIFEST}"
+    ;;
+  status)
+    status_json
+    ;;
+  health)
+    health_json
+    ;;
+  apply)
+    [[ "${LIVE}" -eq 1 ]] || { json_error "live_flag_required" "apply requires --live"; exit 1; }
+    wait_for_runtime || exit 1
+    apply_internal
+    ;;
+  watch)
+    watch_loop
+    ;;
+  rollback)
+    rollback_runtime
+    ;;
+  *)
+    json_error "unknown_command" "${COMMAND}"
+    usage >&2
+    exit 2
+    ;;
+esac

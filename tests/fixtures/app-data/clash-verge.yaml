@@ -1,0 +1,17 @@
+mode: rule
+mixed-port: 7890
+allow-lan: false
+log-level: info
+external-controller-unix: /tmp/verge/verge-mihomo.sock
+proxies:
+  - name: PRIMARY_NODE
+    type: socks5
+    server: 192.0.2.10
+    port: 1080
+proxy-groups:
+  - name: PRIMARY_SELECTOR_GROUP
+    type: select
+    proxies:
+      - PRIMARY_NODE
+rules:
+  - MATCH,PRIMARY_SELECTOR_GROUP

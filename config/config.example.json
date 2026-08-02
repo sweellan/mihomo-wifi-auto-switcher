@@ -1,0 +1,46 @@
+{
+  "network": {
+    "primary_ssid": "PRIMARY_WIFI",
+    "identity_script": null
+  },
+  "profiles": {
+    "primary": {
+      "name": "PRIMARY_PROFILE",
+      "selector_group": "PRIMARY_SELECTOR_GROUP",
+      "pinned_node": "PRIMARY_NODE"
+    },
+    "fallback": {
+      "name": "FALLBACK_PROFILE",
+      "candidate_name_pattern": "(US|United[ _-]?States)"
+    }
+  },
+  "groups": {
+    "active": "__WIFI_SWITCH_ACTIVE__",
+    "primary": "__WIFI_SWITCH_PRIMARY__",
+    "fallback": "__WIFI_SWITCH_FALLBACK__",
+    "fallback_node_prefix": "WIFI-SWITCH::"
+  },
+  "probe": {
+    "url": "https://www.gstatic.com/generate_204",
+    "timeout_ms": 8000,
+    "proxy_host": "127.0.0.1",
+    "require_http_204": true
+  },
+  "watch": {
+    "poll_seconds": 5,
+    "settle_seconds": 4,
+    "failure_cooldown_seconds": 30,
+    "ready_retry_seconds": 2,
+    "ready_timeout_seconds": 90
+  },
+  "logging": {
+    "include_node_names": false
+  },
+  "runtime": {
+    "app_data_dir": null,
+    "mihomo_socket": "/tmp/verge/verge-mihomo.sock",
+    "core_binary": null,
+    "runtime_dir": null,
+    "log_file": null
+  }
+}
