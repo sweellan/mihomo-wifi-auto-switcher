@@ -1,5 +1,7 @@
 # Mihomo Wi-Fi Auto Switcher
 
+[English](README.md) | **简体中文**
+
 在 macOS 切换 Wi-Fi 时，自动选择 Mihomo 的逻辑配置分支和节点。面向 Clash Verge Rev，全程使用 Mihomo 本地 Unix Socket/API，不点击 UI，也不依赖屏幕自动化。
 
 它解决的是这样一类通用需求：

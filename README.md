@@ -1,5 +1,7 @@
 # Mihomo Wi-Fi Auto Switcher
 
+**English** | [简体中文](README.zh-CN.md)
+
 Automatically select a Mihomo routing profile and node when your Mac changes Wi-Fi networks. Designed for Clash Verge Rev, controlled entirely through Mihomo's local Unix-socket API—no UI clicking, no fragile screen automation.
 
 The common use case is a laptop that moves between one designated network and other networks:
