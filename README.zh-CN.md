@@ -38,6 +38,10 @@ UI 自动点击不耐重启，也很难区分“卡片看起来切了”和“�
 - 真实配置 `config/config.json` 已被 Git 忽略。
 - 默认日志不记录原始 SSID 和节点名。
 - watcher 使用进程锁，避免两个循环同时改线路。
+- `pause` 会写入持久人工接管状态，优先级高于 watcher，并可跨登录/重启保持。
+- 线路写入另有互斥锁；`pause` 返回时，不会遗留仍在执行或刚要开始的自动写入。
+- `resume --live` 必须完成一次新的 apply 与读回；失败会退回 manual hold。
+- 连续 probe/apply/readback 失败会打开熔断并进入 manual，而不是无限重试。
 - `rollback --live` 可以重新加载 Clash Verge 原始生成配置并恢复固定节点。
 
 使用 live 模式前请先读 [SECURITY.md](SECURITY.md)。
@@ -49,6 +53,7 @@ UI 自动点击不耐重启，也很难区分“卡片看起来切了”和“�
 - Clash Verge 已缓存两个 remote profile
 - `curl`、`jq`、Ruby
 - LaunchAgent 管理器额外需要 Python 3
+- 可选菜单栏控制中心需要 Xcode Command Line Tools（`swiftc`）
 
 可通过 Homebrew 安装：
 
@@ -108,6 +113,50 @@ plutil -lint /tmp/mihomo-wifi-auto-switcher.plist
 
 生成的 LaunchAgent 使用 `RunAtLoad + KeepAlive`。即使 watcher 比 Clash Verge/Mihomo 更早启动，它也会留在进程内等待 Socket/API 就绪，不会因为一个过短的启动窗口就退出。
 
+可选安装一个可发现的菜单栏控制中心：
+
+```bash
+./bin/manage-control-center render > /tmp/mihomo-wifi-control-center.plist
+plutil -lint /tmp/mihomo-wifi-control-center.plist
+./bin/manage-control-center install --live
+./bin/mihomo-wifi-control status | jq .
+```
+
+安装后，Spotlight 中会出现 **Mihomo Wi-Fi Control Center**。菜单里的“退出”会先进入人工接管并停掉 watcher，再隐藏控制中心；重新打开只恢复 UI，不会顺便恢复自动切换。
+
+## 人工接管与实际运行真值
+
+日常操作统一从 `bin/mihomo-wifi-control` 进入：
+
+```bash
+# 同时查看控制权、watcher、Mihomo 实际 branch/node、系统代理、
+# 活动连接与控制中心状态。
+./bin/mihomo-wifi-control status | jq .
+
+# 立即撤销自动化写权限，并 disable/bootout watcher。
+./bin/mihomo-wifi-control pause
+
+# 只重新打开菜单栏；不会恢复自动化。
+./bin/mihomo-wifi-control open
+
+# 显式恢复持续写权限；如果 apply/readback 失败，会保留 manual 并再次停 watcher。
+./bin/mihomo-wifi-control resume --live
+
+# 先暂停 watcher，再退出并隐藏菜单栏控制中心。
+./bin/mihomo-wifi-control quit
+```
+
+人工接管不是简单 kill 一个 PID，而是写入 runtime 下的私有 `operator-mode.json`。即使 watcher 被 launchd 重新拉起，也会读到 manual 并保持只读。线路写入还有独立互斥锁，因此 `pause` 不会在旧 apply 仍改 selector 时提前宣告成功。
+
+`status` 会刻意分开呈现四类可能互相不一致的状态：
+
+1. Wi-Fi 策略预期的 branch；
+2. Clash Verge UI 中可见的 profile 卡片；
+3. Mihomo API 读到的实际 selector branch 和 node；
+4. 系统代理与 Mihomo 当前活动连接。
+
+Clash Verge 卡片不是线路真值。`truth` 对象来自 Mihomo Unix Socket/API，包含来源、置信度和策略一致性读回；进程存在、菜单显示绿色或 wrapper 命令成功，都不会被当成实际流量已切换的证明。
+
 ## 命令
 
 | 命令 | 是否修改 | 作用 |
@@ -118,6 +167,8 @@ plutil -lint /tmp/mihomo-wifi-auto-switcher.plist
 | `prepare --live` | 是 | 构建、校验并加载运行时 YAML。 |
 | `status` | 否 | 读当前网络分类、Mihomo 状态、branch 与 node。 |
 | `health` | 否 | 严格验证预期 branch、node、delay 和可选 HTTP 204；不一致时返回非零。 |
+| `pause [--reason TEXT]` | 只改控制状态 | 持久进入人工接管，并等待正在执行的自动写入结束。 |
+| `resume --live` | 是 | 按当前 Wi-Fi 重新应用并读回成功后才恢复 auto；失败退回 manual。 |
 | `apply --live` | 是 | 执行一次 reconcile，并读回 branch 与 node。 |
 | `watch --live` | 是 | 长驻监测网络与运行时漂移。 |
 | `rollback --live` | 是 | 恢复 Clash Verge 原始配置和固定节点。 |
@@ -131,12 +182,14 @@ render
 install --live
 start --live
 stop --live
+pause
+resume --live
 status
 uninstall --live
 rollback --live
 ```
 
-`uninstall --live` 不直接丢弃 plist，而是移动到私有 runtime 下的可恢复备份。`rollback --live` 会先停 watcher，再恢复 Clash Verge 原始配置。
+`pause` 会持久进入 manual、disable/bootout 服务并读回三层状态。`resume --live` 先让 watcher 在 manual 下启动，再完成一次可验证 apply，成功后才恢复 auto。`uninstall --live` 不直接丢弃 plist，而是移动到私有 runtime 下的可恢复备份。`rollback --live` 会先进入 manual 并停 watcher，再恢复 Clash Verge 原始配置。
 
 ## 冷启动与自动恢复
 
@@ -146,6 +199,7 @@ macOS 不保证登录项的启动顺序。watcher 可能先启动，而 Mihomo �
 - 每次等待使用有界间隔，避免忙循环；
 - 网络变化后等待 settle；
 - reconcile 失败后进入 cooldown；
+- 连续失败达到 `watch.max_consecutive_failures`（默认 `3`）后打开熔断，持久进入人工接管；
 - SSID 不可读时 fail closed 并继续等待；
 - runtime wrapper 丢失时重建；
 - branch 或固定节点漂移时重新选择；
@@ -153,6 +207,8 @@ macOS 不保证登录项的启动顺序。watcher 可能先启动，而 Mihomo �
 - profile cache 更新后重新构建运行时配置。
 
 这也解释了为什么“进程启动了”不等于“业务成功”。最终应以 `health` 对 branch、node 和探测结果的读回为准。
+
+熔断后不会自动猜另一个 profile 或地区。只有显式执行 `resume --live`，并且新的 apply/readback 成功，失败计数才会清零并重新授权 watcher 写入。
 
 ## macOS 无法读取 SSID 怎么办
 
@@ -172,8 +228,19 @@ macOS 不保证登录项的启动顺序。watcher 可能先启动，而 Mihomo �
 - `runtime.runtime_dir` 必须位于 `app_data_dir` 内，才能通过 Mihomo SAFE_PATH 检查。
 - 自动找不到内核时，可以显式设置 `runtime.core_binary`。
 - `probe.require_http_204` 用 `mixed-port` 做端到端探测；只有探测地址在你的网络不可用时才建议关闭。
+- `watch.failure_cooldown_seconds` 控制一次失败后最早何时允许重试。
+- `watch.max_consecutive_failures` 控制连续失败多少次后进入持久 manual hold。
 - `logging.include_node_names` 默认是 `false`；交互式 `status/health` 仍会显示本机节点读回，因为这是核验真实线路所必需的。
 - 当前只导入备用配置里的 inline `proxies`，尚未支持只通过 proxy provider 暴露的节点。
+
+## 选点时机与已知边界
+
+- watcher 会按配置轮询，但不是每一轮都重新测速。只有网络身份变化，或发现 wrapper、源 profile、branch、固定节点、候选成员发生漂移时才 apply。
+- 备用分支只并发探测 `candidate_name_pattern` 匹配的候选，并从成功结果里选择延迟最低者。全部 timeout 时本次 apply 失败，不会静默降级到不匹配地区或另一个 profile。
+- 某个备用节点成功选中后，仅仅变慢不会触发持续重新择优；网络变化、wrapper 丢失、源 profile 更新或 selector 漂移才会再次选点。
+- 尚未实现订阅额度/到期感知。额度未知不能伪装成充足，节点 probe 失败也不能单独推断为额度耗尽。
+- 熔断能限制自动化反复争夺线路，但无法让不可用订阅恢复；它的目标是及时把控制权交还给人。
+- 当前 runtime builder 只导入备用 profile 的 inline `proxies`，尚不支持只通过 proxy provider 暴露的节点。
 
 ## 更新订阅
 
@@ -185,13 +252,28 @@ watcher 会检查 profile cache 的修改时间，发现源文件更新后重建
 
 如果固定节点消失或配置结构不再兼容，构建会明确失败，不会静默切到一个意外分支。此时更新私有配置，重新 `prepare`，再手动执行一次 `apply --live`。
 
+## 回滚与卸载
+
+紧急回滚会先进入 manual 并停 watcher：
+
+```bash
+./bin/manage-launch-agent rollback --live
+```
+
+卸载自动启动和菜单栏控制中心时，plist 会进入私有 runtime 下的可恢复备份：
+
+```bash
+./bin/manage-launch-agent uninstall --live
+./bin/manage-control-center uninstall --live
+```
+
 ## 测试
 
 ```bash
 ./tests/run-all.sh
 ```
 
-测试只使用合成 profile 和文档专用 IP 段，覆盖：dry-run/fail-closed、runtime builder、LaunchAgent 渲染和 release-safety。它不宣称覆盖所有订阅格式，也不能替代你在本机进行一次真实的 Wi-Fi 去程/回程切换验收。
+测试只使用合成 profile 和文档专用 IP 段，覆盖：dry-run/fail-closed、runtime builder、API 读回、持久人工接管、恢复失败回退、连续失败熔断、LaunchAgent/控制中心渲染、Swift typecheck 和 release-safety。它不宣称覆盖所有订阅格式，也不能替代你在本机进行一次真实的 Wi-Fi 去程/回程切换验收。
 
 ## 发布前隐私检查
 

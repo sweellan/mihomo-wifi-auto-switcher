@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+CONTROL_BIN="${SCRIPT_DIR}/mihomo-wifi-control"
+LAUNCH_MANAGER="${SCRIPT_DIR}/manage-launch-agent"
+SOURCE_APP="${REPO_DIR}/ui/MihomoWifiControlCenter.swift"
+SOURCE_LAUNCHER="${REPO_DIR}/ui/MihomoWifiLauncher.swift"
+APP_INFO="${REPO_DIR}/config/MihomoWifiControlCenter-Info.plist"
+LAUNCHER_INFO="${REPO_DIR}/config/MihomoWifiLauncher-Info.plist"
+CONFIG_FILE="${MIHOMO_WIFI_SWITCHER_CONFIG:-${REPO_DIR}/config/config.json}"
+COMMAND="status"
+OUTPUT_FILE=""
+LIVE=0
+REASON="operator-request"
+LABEL="io.github.mihomo-wifi-auto-switcher.control-center"
+
+usage() {
+  printf '%s\n' \
+    "Usage:" \
+    "  manage-control-center render [--output PATH] [--config PATH]" \
+    "  manage-control-center build [--config PATH]" \
+    "  manage-control-center install --live [--config PATH]" \
+    "  manage-control-center open [--reason TEXT] [--config PATH]" \
+    "  manage-control-center quit [--reason TEXT] [--config PATH]" \
+    "  manage-control-center status [--config PATH]" \
+    "  manage-control-center uninstall --live [--config PATH]"
+}
+
+normalize_path() {
+  ruby -e 'puts File.expand_path(ARGV.fetch(0))' "$1"
+}
+
+json_error() {
+  local code="$1"
+  local detail="${2:-}"
+  jq -cn --arg code "${code}" --arg detail "${detail}" '{status:"error",error:$code,detail:(if $detail=="" then null else $detail end)}' >&2
+}
+
+require_live() {
+  [[ "${LIVE}" -eq 1 ]] || {
+    json_error "live_flag_required" "${COMMAND} installs or removes a local application and LaunchAgent"
+    return 1
+  }
+}
+
+load_paths() {
+  command -v ruby >/dev/null 2>&1 || { json_error "dependency_missing" "ruby"; return 1; }
+  command -v jq >/dev/null 2>&1 || { json_error "dependency_missing" "jq"; return 1; }
+  CONFIG_FILE="$(normalize_path "${CONFIG_FILE}")"
+  [[ -f "${CONFIG_FILE}" ]] || { json_error "config_not_found"; return 1; }
+  local app_data
+  local configured_runtime
+  app_data="$(jq -r '.runtime.app_data_dir // empty' "${CONFIG_FILE}")"
+  if [[ -n "${app_data}" ]]; then
+    APP_DATA_DIR="$(normalize_path "${app_data}")"
+  else
+    APP_DATA_DIR="${HOME}/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev"
+  fi
+  configured_runtime="$(jq -r '.runtime.runtime_dir // empty' "${CONFIG_FILE}")"
+  if [[ -n "${configured_runtime}" ]]; then
+    RUNTIME_DIR="$(normalize_path "${configured_runtime}")"
+  else
+    RUNTIME_DIR="${APP_DATA_DIR}/mihomo-wifi-auto-switcher"
+  fi
+  case "${RUNTIME_DIR}/" in
+    "${APP_DATA_DIR}/"*) ;;
+    *) json_error "runtime_dir_outside_app_data"; return 1 ;;
+  esac
+  CONTROL_ROOT="${RUNTIME_DIR}/control-center"
+  APP_BUNDLE="${CONTROL_ROOT}/MihomoWifiControlCenter.app"
+  APP_EXECUTABLE="${APP_BUNDLE}/Contents/MacOS/MihomoWifiControlCenter"
+  UI_MODE_FILE="${CONTROL_ROOT}/operator-ui-mode.json"
+  LAUNCHER_APP="${MIHOMO_WIFI_LAUNCHER_APP:-${HOME}/Applications/Mihomo Wi-Fi Control Center.app}"
+  LAUNCHER_EXECUTABLE="${LAUNCHER_APP}/Contents/MacOS/MihomoWifiLauncher"
+  PLIST_PATH="${HOME}/Library/LaunchAgents/${LABEL}.plist"
+  DOMAIN="gui/$(id -u)"
+  SERVICE="${DOMAIN}/${LABEL}"
+  STDOUT_LOG="${CONTROL_ROOT}/control-center.stdout.log"
+  STDERR_LOG="${CONTROL_ROOT}/control-center.stderr.log"
+}
+
+write_ui_mode() {
+  local mode="$1"
+  local temporary
+  mkdir -p "${CONTROL_ROOT}"
+  chmod 700 "${CONTROL_ROOT}" 2>/dev/null || true
+  temporary="${UI_MODE_FILE}.tmp.${BASHPID:-$$}"
+  umask 077
+  jq -cn --arg mode "${mode}" --arg reason "${REASON}" --arg updated_at "$(date '+%Y-%m-%dT%H:%M:%S%z')" '{schema:"mihomo-wifi-control-center-mode/v1",mode:$mode,reason:$reason,updated_at:$updated_at}' >"${temporary}"
+  mv "${temporary}" "${UI_MODE_FILE}"
+  chmod 600 "${UI_MODE_FILE}" 2>/dev/null || true
+}
+
+ui_mode() {
+  if [[ -f "${UI_MODE_FILE}" ]]; then
+    jq -er '.mode | select(. == "visible" or . == "hidden")' "${UI_MODE_FILE}" 2>/dev/null || printf 'hidden\n'
+  else
+    printf 'visible\n'
+  fi
+}
+
+service_loaded() {
+  launchctl print "${SERVICE}" >/dev/null 2>&1
+}
+
+service_disabled() {
+  launchctl print-disabled "${DOMAIN}" 2>/dev/null |
+    awk -v label="${LABEL}" 'index($0,label) && /=> disabled/ {found=1} END {exit(found?0:1)}'
+}
+
+status_json() {
+  local mode
+  local installed=false
+  local disabled=false
+  local loaded=false
+  local state="not_loaded"
+  local pid=""
+  mode="$(ui_mode)"
+  [[ -f "${PLIST_PATH}" && -x "${APP_EXECUTABLE}" ]] && installed=true
+  service_disabled && disabled=true
+  if service_loaded; then
+    loaded=true
+    local details
+    details="$(launchctl print "${SERVICE}" 2>/dev/null)"
+    state="$(awk -F'= ' '/^[[:space:]]*state = / {print $2; exit}' <<<"${details}")"
+    pid="$(awk -F'= ' '/^[[:space:]]*pid = / {print $2; exit}' <<<"${details}")"
+    [[ -n "${state}" ]] || state="loaded"
+  fi
+  jq -cn \
+    --arg mode "${mode}" \
+    --arg launcher "${LAUNCHER_APP}" \
+    --argjson installed "${installed}" \
+    --argjson disabled "${disabled}" \
+    --argjson loaded "${loaded}" \
+    --arg state "${state}" \
+    --arg pid "${pid}" \
+    '{schema:"mihomo-wifi-control-center-status/v1",mode:$mode,visible:($mode=="visible" and $loaded),user_hidden:($mode=="hidden"),launcher_app:$launcher,installed:$installed,launchd:{disabled:$disabled,loaded:$loaded,state:$state,pid:(if $pid=="" then null else ($pid|tonumber) end)}}'
+}
+
+render_plist() {
+  local target="${1:-}"
+  local path_value="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  [[ -z "${target}" ]] || mkdir -p "$(dirname "${target}")"
+  /usr/bin/python3 - "${target}" "${LABEL}" "${APP_EXECUTABLE}" "${REPO_DIR}" "${STDOUT_LOG}" "${STDERR_LOG}" "${path_value}" "${CONTROL_BIN}" "${CONFIG_FILE}" <<'PY'
+import os
+import plistlib
+import sys
+
+target, label, executable, workdir, stdout_log, stderr_log, path_value, control_bin, config = sys.argv[1:]
+payload = {
+    "Label": label,
+    "ProgramArguments": [executable],
+    "WorkingDirectory": workdir,
+    "RunAtLoad": True,
+    "KeepAlive": False,
+    "ProcessType": "Interactive",
+    "EnvironmentVariables": {
+        "PATH": path_value,
+        "MIHOMO_WIFI_CONTROL_BIN": control_bin,
+        "MIHOMO_WIFI_SWITCHER_CONFIG": config,
+    },
+    "StandardOutPath": stdout_log,
+    "StandardErrorPath": stderr_log,
+}
+data = plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=False)
+if target:
+    temporary = f"{target}.tmp.{os.getpid()}"
+    with open(temporary, "wb") as handle:
+        handle.write(data)
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, target)
+else:
+    sys.stdout.buffer.write(data)
+PY
+}
+
+build_apps() {
+  command -v swiftc >/dev/null 2>&1 || { json_error "dependency_missing" "swiftc"; return 1; }
+  plutil -lint "${APP_INFO}" >/dev/null || return 1
+  plutil -lint "${LAUNCHER_INFO}" >/dev/null || return 1
+  mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${LAUNCHER_APP}/Contents/MacOS" "${LAUNCHER_APP}/Contents/Resources"
+  cp "${APP_INFO}" "${APP_BUNDLE}/Contents/Info.plist"
+  cp "${LAUNCHER_INFO}" "${LAUNCHER_APP}/Contents/Info.plist"
+  /usr/bin/swiftc -O -framework AppKit "${SOURCE_APP}" -o "${APP_EXECUTABLE}" || return 1
+  /usr/bin/swiftc -O -framework AppKit "${SOURCE_LAUNCHER}" -o "${LAUNCHER_EXECUTABLE}" || return 1
+  printf '%s\n' "${CONTROL_BIN}" >"${LAUNCHER_APP}/Contents/Resources/control-bin-path"
+  printf '%s\n' "${CONFIG_FILE}" >"${LAUNCHER_APP}/Contents/Resources/config-path"
+  chmod 700 "${APP_EXECUTABLE}" "${LAUNCHER_EXECUTABLE}"
+  chmod 600 "${LAUNCHER_APP}/Contents/Resources/control-bin-path" "${LAUNCHER_APP}/Contents/Resources/config-path"
+  /usr/bin/codesign --force --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || return 1
+  /usr/bin/codesign --force --sign - "${LAUNCHER_APP}" >/dev/null 2>&1 || return 1
+  jq -cn --arg app "${APP_BUNDLE}" --arg launcher "${LAUNCHER_APP}" '{status:"built",control_center_app:$app,launcher_app:$launcher}'
+}
+
+install_center() {
+  require_live || return 1
+  build_apps >/dev/null || return 1
+  mkdir -p "${HOME}/Library/LaunchAgents"
+  render_plist "${PLIST_PATH}" || return 1
+  write_ui_mode "visible"
+  service_loaded && launchctl bootout "${SERVICE}" >/dev/null 2>&1 || true
+  launchctl enable "${SERVICE}"
+  launchctl bootstrap "${DOMAIN}" "${PLIST_PATH}" || return 1
+  jq -c '. + {status:"installed",readback:"passed"}' <<<"$(status_json)"
+}
+
+open_center() {
+  [[ -f "${PLIST_PATH}" && -x "${APP_EXECUTABLE}" ]] || { json_error "control_center_not_installed"; return 1; }
+  write_ui_mode "visible"
+  launchctl enable "${SERVICE}"
+  if service_loaded; then
+    launchctl kickstart -k "${SERVICE}" || return 1
+  else
+    launchctl bootstrap "${DOMAIN}" "${PLIST_PATH}" || return 1
+  fi
+  jq -c '. + {status:"opened",readback:"passed",automation_resumed:false}' <<<"$(status_json)"
+}
+
+quit_center() {
+  local automation
+  automation="$("${LAUNCH_MANAGER}" pause --reason "${REASON}" --config "${CONFIG_FILE}")" || return 1
+  write_ui_mode "hidden"
+  launchctl disable "${SERVICE}"
+  service_loaded && launchctl bootout "${SERVICE}" >/dev/null 2>&1 || true
+  local center
+  center="$(status_json)"
+  jq -cn --argjson automation "${automation}" --argjson control_center "${center}" '{status:"quit",readback:"passed",automation:$automation,control_center:$control_center}'
+}
+
+uninstall_center() {
+  require_live || return 1
+  "${LAUNCH_MANAGER}" pause --reason "control-center-uninstall" --config "${CONFIG_FILE}" >/dev/null || return 1
+  launchctl disable "${SERVICE}" >/dev/null 2>&1 || true
+  service_loaded && launchctl bootout "${SERVICE}" >/dev/null 2>&1 || true
+  local backup=""
+  if [[ -f "${PLIST_PATH}" ]]; then
+    mkdir -p "${CONTROL_ROOT}/backups"
+    backup="${CONTROL_ROOT}/backups/${LABEL}.$(date '+%Y%m%d%H%M%S').plist"
+    mv "${PLIST_PATH}" "${backup}"
+  fi
+  jq -cn --arg backup "${backup}" '{status:"uninstalled",recoverable_plist_backup:(if $backup=="" then null else $backup end),automation_paused:true}'
+}
+
+if [[ $# -gt 0 && "${1}" != --* ]]; then
+  COMMAND="$1"
+  shift
+fi
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config)
+      [[ $# -ge 2 && -n "${2}" ]] || { json_error "missing_config_value"; exit 2; }
+      CONFIG_FILE="$2"
+      shift 2
+      ;;
+    --output)
+      [[ $# -ge 2 && -n "${2}" ]] || { json_error "missing_output_value"; exit 2; }
+      OUTPUT_FILE="$2"
+      shift 2
+      ;;
+    --reason)
+      [[ $# -ge 2 && -n "${2}" ]] || { json_error "missing_reason_value"; exit 2; }
+      REASON="$2"
+      shift 2
+      ;;
+    --live)
+      LIVE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      json_error "unknown_argument" "$1"
+      exit 2
+      ;;
+  esac
+done
+
+load_paths || exit 1
+case "${COMMAND}" in
+  render)
+    [[ -z "${OUTPUT_FILE}" ]] || OUTPUT_FILE="$(normalize_path "${OUTPUT_FILE}")"
+    render_plist "${OUTPUT_FILE}"
+    ;;
+  build) build_apps ;;
+  install) install_center ;;
+  open) open_center ;;
+  quit) quit_center ;;
+  status) status_json ;;
+  uninstall) uninstall_center ;;
+  *)
+    json_error "unknown_command" "${COMMAND}"
+    usage >&2
+    exit 2
+    ;;
+esac

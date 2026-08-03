@@ -9,6 +9,7 @@ from urllib.parse import unquote, urlparse
 
 
 SOCKET_PATH = sys.argv[1]
+FAIL_DELAY_PROBES = os.environ.get("FAKE_MIHOMO_FAIL_DELAY_PROBES") == "1"
 
 
 def original_state():
@@ -52,12 +53,13 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def send_json(self, status, payload):
-        body = json.dumps(payload, separators=(",", ":")).encode()
+        body = b"" if status == 204 else json.dumps(payload, separators=(",", ":")).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if body:
+            self.wfile.write(body)
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -67,10 +69,18 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/proxies":
             self.send_json(200, {"proxies": STATE["proxies"]})
             return
+        if parsed.path == "/connections":
+            active = STATE["proxies"].get("__WIFI_SWITCH_ACTIVE__", {}).get("now")
+            selected = STATE["proxies"].get(active, {}).get("now") if active else None
+            chains = [selected, active] if selected and active else []
+            self.send_json(200, {"connections": [{"id": "synthetic-connection", "chains": chains}]})
+            return
         if parsed.path.startswith("/proxies/") and parsed.path.endswith("/delay"):
             encoded_name = parsed.path[len("/proxies/") : -len("/delay")].rstrip("/")
             name = unquote(encoded_name)
-            if name in STATE["proxies"]:
+            if FAIL_DELAY_PROBES and name in STATE["proxies"]:
+                self.send_json(504, {"error": "synthetic delay timeout"})
+            elif name in STATE["proxies"]:
                 delay = 25 if "FALLBACK" in name else 40
                 self.send_json(200, {"delay": delay})
             else:

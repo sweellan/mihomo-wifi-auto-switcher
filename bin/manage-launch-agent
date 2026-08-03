@@ -10,6 +10,7 @@ CONFIG_FILE="${MIHOMO_WIFI_SWITCHER_CONFIG:-${REPO_DIR}/config/config.json}"
 LABEL="io.github.mihomo-wifi-auto-switcher"
 OUTPUT_FILE=""
 LIVE=0
+REASON="operator-request"
 
 usage() {
   printf '%s\n' \
@@ -18,6 +19,8 @@ usage() {
     "  manage-launch-agent install --live [--config PATH]" \
     "  manage-launch-agent start --live [--config PATH]" \
     "  manage-launch-agent stop --live [--config PATH]" \
+    "  manage-launch-agent pause [--reason TEXT] [--config PATH]" \
+    "  manage-launch-agent resume --live [--reason TEXT] [--config PATH]" \
     "  manage-launch-agent status [--config PATH]" \
     "  manage-launch-agent uninstall --live [--config PATH]" \
     "  manage-launch-agent rollback --live [--config PATH]"
@@ -119,12 +122,19 @@ service_loaded() {
   launchctl print "${SERVICE}" >/dev/null 2>&1
 }
 
+service_disabled() {
+  launchctl print-disabled "${DOMAIN}" 2>/dev/null |
+    awk -v label="${LABEL}" 'index($0,label) && /=> disabled/ {found=1} END {exit(found?0:1)}'
+}
+
 print_status() {
   local loaded=false
   local state="not_loaded"
   local pid=""
   local installed=false
+  local disabled=false
   [[ -f "${PLIST_PATH}" ]] && installed=true
+  service_disabled && disabled=true
   if service_loaded; then
     loaded=true
     local details
@@ -137,10 +147,11 @@ print_status() {
     --arg label "${LABEL}" \
     --arg plist "${PLIST_PATH}" \
     --argjson installed "${installed}" \
+    --argjson disabled "${disabled}" \
     --argjson loaded "${loaded}" \
     --arg state "${state}" \
     --arg pid "${pid}" \
-    '{label:$label,plist:$plist,installed:$installed,loaded:$loaded,state:$state,pid:(if $pid=="" then null else ($pid|tonumber) end)}'
+    '{label:$label,plist:$plist,installed:$installed,disabled:$disabled,loaded:$loaded,state:$state,pid:(if $pid=="" then null else ($pid|tonumber) end)}'
 }
 
 install_agent() {
@@ -153,6 +164,7 @@ install_agent() {
   fi
   render_plist "${PLIST_PATH}" || return 1
   service_loaded && launchctl bootout "${SERVICE}" >/dev/null 2>&1 || true
+  launchctl enable "${SERVICE}"
   launchctl bootstrap "${DOMAIN}" "${PLIST_PATH}" || return 1
   print_status
 }
@@ -160,12 +172,53 @@ install_agent() {
 start_agent() {
   require_live || return 1
   [[ -f "${PLIST_PATH}" ]] || { json_error "launch_agent_not_installed"; return 1; }
+  launchctl enable "${SERVICE}"
   if service_loaded; then
     launchctl kickstart -k "${SERVICE}" || return 1
   else
     launchctl bootstrap "${DOMAIN}" "${PLIST_PATH}" || return 1
   fi
   print_status
+}
+
+pause_agent() {
+  local operator
+  operator="$("${SWITCHER}" pause --reason "${REASON}" --config "${CONFIG_FILE}")" || return 1
+  launchctl disable "${SERVICE}"
+  if service_loaded; then
+    launchctl bootout "${SERVICE}" || return 1
+  fi
+  local service_status
+  service_status="$(print_status)"
+  if [[ "$(jq -r '.operator.mode' <<<"${operator}")" != "manual" ||
+        "$(jq -r '.disabled' <<<"${service_status}")" != "true" ||
+        "$(jq -r '.loaded' <<<"${service_status}")" != "false" ]]; then
+    json_error "pause_readback_failed"
+    return 1
+  fi
+  jq -cn --argjson operator "${operator}" --argjson launch_agent "${service_status}" '{status:"paused",readback:"passed",operator:$operator.operator,watch:$operator.watch,launch_agent:$launch_agent}'
+}
+
+resume_agent() {
+  require_live || return 1
+  [[ -f "${PLIST_PATH}" ]] || { json_error "launch_agent_not_installed"; return 1; }
+  launchctl enable "${SERVICE}"
+  if service_loaded; then
+    launchctl kickstart -k "${SERVICE}" || return 1
+  else
+    launchctl bootstrap "${DOMAIN}" "${PLIST_PATH}" || return 1
+  fi
+  local operator
+  if ! operator="$("${SWITCHER}" resume --live --reason "${REASON}" --config "${CONFIG_FILE}")"; then
+    "${SWITCHER}" pause --reason "resume-failed" --config "${CONFIG_FILE}" >/dev/null 2>&1 || true
+    launchctl disable "${SERVICE}" >/dev/null 2>&1 || true
+    service_loaded && launchctl bootout "${SERVICE}" >/dev/null 2>&1 || true
+    json_error "resume_failed" "manual hold restored and watcher disabled"
+    return 1
+  fi
+  local service_status
+  service_status="$(print_status)"
+  jq -cn --argjson operator "${operator}" --argjson launch_agent "${service_status}" '{status:"resumed",readback:"passed",operator:$operator.operator,apply:$operator.apply,launch_agent:$launch_agent}'
 }
 
 stop_agent() {
@@ -191,6 +244,8 @@ uninstall_agent() {
 
 rollback_agent() {
   require_live || return 1
+  "${SWITCHER}" pause --reason "rollback" --config "${CONFIG_FILE}" >/dev/null || return 1
+  launchctl disable "${SERVICE}" >/dev/null 2>&1 || true
   service_loaded && launchctl bootout "${SERVICE}" >/dev/null 2>&1 || true
   "${SWITCHER}" rollback --live --config "${CONFIG_FILE}"
 }
@@ -215,6 +270,11 @@ while [[ $# -gt 0 ]]; do
       LIVE=1
       shift
       ;;
+    --reason)
+      [[ $# -ge 2 && -n "${2}" ]] || { printf '%s\n' "error=missing_reason_value" >&2; exit 2; }
+      REASON="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -238,6 +298,8 @@ case "${COMMAND}" in
   install) install_agent ;;
   start) start_agent ;;
   stop) stop_agent ;;
+  pause) pause_agent ;;
+  resume) resume_agent ;;
   status) print_status ;;
   uninstall) uninstall_agent ;;
   rollback) rollback_agent ;;

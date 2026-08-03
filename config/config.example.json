@@ -30,6 +30,7 @@
     "poll_seconds": 5,
     "settle_seconds": 4,
     "failure_cooldown_seconds": 30,
+    "max_consecutive_failures": 3,
     "ready_retry_seconds": 2,
     "ready_timeout_seconds": 90
   },

@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SWITCHER="${SCRIPT_DIR}/mihomo-wifi-switcher"
+LAUNCH_MANAGER="${SCRIPT_DIR}/manage-launch-agent"
+CONTROL_CENTER_MANAGER="${SCRIPT_DIR}/manage-control-center"
+CONFIG_FILE="${MIHOMO_WIFI_SWITCHER_CONFIG:-${REPO_DIR}/config/config.json}"
+COMMAND="status"
+LIVE=0
+REASON="operator-request"
+
+usage() {
+  printf '%s\n' \
+    "Mihomo Wi-Fi Control" \
+    "" \
+    "Usage:" \
+    "  mihomo-wifi-control status [--config PATH]" \
+    "  mihomo-wifi-control pause [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-control resume --live [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-control quit [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-control open [--reason TEXT] [--config PATH]" \
+    "" \
+    "open only reopens the control center; it never resumes automation."
+}
+
+json_error() {
+  local code="$1"
+  local detail="${2:-}"
+  jq -cn --arg code "${code}" --arg detail "${detail}" '{status:"error",error:$code,detail:(if $detail=="" then null else $detail end)}' >&2
+}
+
+status_json() {
+  local automation
+  local launch_agent
+  local control_center="null"
+  automation="$("${SWITCHER}" status --config "${CONFIG_FILE}")" || return 1
+  launch_agent="$("${LAUNCH_MANAGER}" status --config "${CONFIG_FILE}")" || return 1
+  if [[ -x "${CONTROL_CENTER_MANAGER}" ]]; then
+    control_center="$("${CONTROL_CENTER_MANAGER}" status --config "${CONFIG_FILE}" 2>/dev/null || printf 'null')"
+  fi
+  jq -cn \
+    --argjson automation "${automation}" \
+    --argjson launch_agent "${launch_agent}" \
+    --argjson control_center "${control_center}" \
+    '{schema:"mihomo-wifi-control-status/v1",operator:$automation.operator,watch:$automation.watch,truth:$automation.truth,network_identity:$automation.network_identity,launch_agent:$launch_agent,control_center:$control_center}'
+}
+
+if [[ $# -gt 0 && "${1}" != --* ]]; then
+  COMMAND="$1"
+  shift
+fi
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config)
+      [[ $# -ge 2 && -n "${2}" ]] || { json_error "missing_config_value"; exit 2; }
+      CONFIG_FILE="$2"
+      shift 2
+      ;;
+    --reason)
+      [[ $# -ge 2 && -n "${2}" ]] || { json_error "missing_reason_value"; exit 2; }
+      REASON="$2"
+      shift 2
+      ;;
+    --live)
+      LIVE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      json_error "unknown_argument" "$1"
+      exit 2
+      ;;
+  esac
+done
+
+case "${COMMAND}" in
+  status)
+    status_json
+    ;;
+  pause)
+    "${LAUNCH_MANAGER}" pause --reason "${REASON}" --config "${CONFIG_FILE}"
+    ;;
+  resume)
+    [[ "${LIVE}" -eq 1 ]] || { json_error "live_flag_required" "resume requires --live"; exit 1; }
+    "${LAUNCH_MANAGER}" resume --live --reason "${REASON}" --config "${CONFIG_FILE}"
+    ;;
+  quit)
+    "${CONTROL_CENTER_MANAGER}" quit --reason "${REASON}" --config "${CONFIG_FILE}"
+    ;;
+  open)
+    "${CONTROL_CENTER_MANAGER}" open --reason "${REASON}" --config "${CONFIG_FILE}"
+    ;;
+  *)
+    json_error "unknown_command" "${COMMAND}"
+    usage >&2
+    exit 2
+    ;;
+esac

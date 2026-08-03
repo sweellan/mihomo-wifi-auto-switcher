@@ -11,6 +11,8 @@ CONFIG_FILE="${MIHOMO_WIFI_SWITCHER_CONFIG:-${REPO_DIR}/config/config.json}"
 SSID_OVERRIDE=""
 LIVE=0
 WATCH_LOCK_HELD=0
+MUTATION_LOCK_HELD=0
+OPERATOR_REASON="operator-request"
 
 usage() {
   printf '%s\n' \
@@ -22,6 +24,8 @@ usage() {
     "  mihomo-wifi-switcher prepare [--live] [--config PATH]" \
     "  mihomo-wifi-switcher status [--ssid SSID] [--config PATH]" \
     "  mihomo-wifi-switcher health [--ssid SSID] [--config PATH]" \
+    "  mihomo-wifi-switcher pause [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-switcher resume --live [--reason TEXT] [--config PATH]" \
     "  mihomo-wifi-switcher apply [--ssid SSID] --live [--config PATH]" \
     "  mihomo-wifi-switcher watch --live [--config PATH]" \
     "  mihomo-wifi-switcher rollback --live [--config PATH]" \
@@ -112,6 +116,9 @@ load_config() {
   RUNTIME_MANIFEST="${RUNTIME_DIR}/runtime-manifest.json"
   ORIGINAL_CONFIG="${APP_DATA_DIR}/clash-verge.yaml"
   WATCH_LOCK_DIR="${RUNTIME_DIR}/watch.lock"
+  MUTATION_LOCK_DIR="${RUNTIME_DIR}/mutation.lock"
+  OPERATOR_MODE_FILE="${RUNTIME_DIR}/operator-mode.json"
+  WATCH_STATE_FILE="${RUNTIME_DIR}/watch-state.json"
 
   configured_core_bin="$(cfg_optional '.runtime.core_binary')"
   if [[ -n "${configured_core_bin}" ]]; then
@@ -132,10 +139,16 @@ load_config() {
   POLL_SECONDS="$(cfg_required '.watch.poll_seconds')" || return 1
   SETTLE_SECONDS="$(cfg_required '.watch.settle_seconds')" || return 1
   FAILURE_COOLDOWN_SECONDS="$(cfg_required '.watch.failure_cooldown_seconds')" || return 1
+  MAX_CONSECUTIVE_FAILURES="$(jq -r '.watch.max_consecutive_failures // 3' "${CONFIG_FILE}")"
   READY_RETRY_SECONDS="$(jq -r '.watch.ready_retry_seconds // 2' "${CONFIG_FILE}")"
   READY_TIMEOUT_SECONDS="$(jq -r '.watch.ready_timeout_seconds // 90' "${CONFIG_FILE}")"
   INCLUDE_NODE_NAMES="$(jq -r '.logging.include_node_names // false' "${CONFIG_FILE}")"
   IDENTITY_SCRIPT="$(cfg_optional '.network.identity_script')"
+
+  [[ "${POLL_SECONDS}" =~ ^[0-9]+([.][0-9]+)?$ ]] || { json_error "invalid_poll_seconds"; return 1; }
+  [[ "${SETTLE_SECONDS}" =~ ^[0-9]+([.][0-9]+)?$ ]] || { json_error "invalid_settle_seconds"; return 1; }
+  [[ "${FAILURE_COOLDOWN_SECONDS}" =~ ^[0-9]+$ ]] || { json_error "invalid_failure_cooldown_seconds"; return 1; }
+  [[ "${MAX_CONSECUTIVE_FAILURES}" =~ ^[1-9][0-9]*$ ]] || { json_error "invalid_max_consecutive_failures"; return 1; }
 }
 
 now_iso() {
@@ -148,6 +161,124 @@ append_event() {
   chmod 700 "${RUNTIME_DIR}" 2>/dev/null || true
   printf '%s\n' "${payload}" >>"${LOG_FILE}"
   chmod 600 "${LOG_FILE}" 2>/dev/null || true
+}
+
+atomic_json_write() {
+  local target="$1"
+  local payload="$2"
+  local temporary
+  mkdir -p "$(dirname "${target}")"
+  chmod 700 "$(dirname "${target}")" 2>/dev/null || true
+  temporary="${target}.tmp.${BASHPID:-$$}"
+  umask 077
+  printf '%s\n' "${payload}" >"${temporary}"
+  mv "${temporary}" "${target}"
+  chmod 600 "${target}" 2>/dev/null || true
+}
+
+operator_mode() {
+  if [[ -f "${OPERATOR_MODE_FILE}" ]]; then
+    jq -er '.mode | select(. == "auto" or . == "manual" or . == "resuming")' "${OPERATOR_MODE_FILE}" 2>/dev/null || printf 'manual\n'
+  else
+    printf 'auto\n'
+  fi
+}
+
+operator_state_json() {
+  if [[ -f "${OPERATOR_MODE_FILE}" ]] && jq -e 'type == "object" and (.mode == "auto" or .mode == "manual" or .mode == "resuming")' "${OPERATOR_MODE_FILE}" >/dev/null 2>&1; then
+    jq -c '. + {persisted:true,manual_control:(.mode != "auto"),automation_allowed:(.mode == "auto")}' "${OPERATOR_MODE_FILE}"
+  elif [[ -f "${OPERATOR_MODE_FILE}" ]]; then
+    jq -cn --arg file "${OPERATOR_MODE_FILE}" '{schema:"mihomo-wifi-operator-mode/v1",mode:"manual",reason:"invalid_mode_file_fail_closed",updated_at:null,persisted:true,mode_file:$file,manual_control:true,automation_allowed:false}'
+  else
+    jq -cn --arg file "${OPERATOR_MODE_FILE}" '{schema:"mihomo-wifi-operator-mode/v1",mode:"auto",reason:"default",updated_at:null,persisted:false,mode_file:$file,manual_control:false,automation_allowed:true}'
+  fi
+}
+
+write_operator_mode() {
+  local mode="$1"
+  local reason="$2"
+  local payload
+  case "${mode}" in
+    auto|manual|resuming) ;;
+    *) json_error "invalid_operator_mode" "${mode}"; return 1 ;;
+  esac
+  payload="$(jq -cn \
+    --arg mode "${mode}" \
+    --arg reason "${reason}" \
+    --arg updated_at "$(now_iso)" \
+    --arg file "${OPERATOR_MODE_FILE}" \
+    '{schema:"mihomo-wifi-operator-mode/v1",mode:$mode,reason:$reason,updated_at:$updated_at,mode_file:$file}')"
+  atomic_json_write "${OPERATOR_MODE_FILE}" "${payload}"
+}
+
+automation_write_allowed() {
+  local mode
+  mode="$(operator_mode)"
+  [[ "${mode}" == "auto" || "${mode}" == "resuming" ]]
+}
+
+require_automation_write_allowed() {
+  automation_write_allowed || {
+    json_error "manual_hold" "automation writes are paused; run resume --live to restore them"
+    return 1
+  }
+}
+
+watch_state_json() {
+  if [[ -f "${WATCH_STATE_FILE}" ]] && jq -e 'type == "object"' "${WATCH_STATE_FILE}" >/dev/null 2>&1; then
+    jq -c '. + {persisted:true}' "${WATCH_STATE_FILE}"
+  else
+    jq -cn --arg file "${WATCH_STATE_FILE}" '{schema:"mihomo-wifi-watch-state/v1",consecutive_failures:0,last_error:null,last_failure_at:null,last_success_at:null,next_retry_epoch:0,circuit_open:false,state_file:$file,persisted:false}'
+  fi
+}
+
+write_watch_state() {
+  atomic_json_write "${WATCH_STATE_FILE}" "$1"
+}
+
+reset_watch_failures() {
+  local previous
+  local last_success_at
+  previous="$(watch_state_json)"
+  last_success_at="$(now_iso)"
+  write_watch_state "$(jq -cn \
+    --arg last_success_at "${last_success_at}" \
+    --arg file "${WATCH_STATE_FILE}" \
+    '{schema:"mihomo-wifi-watch-state/v1",consecutive_failures:0,last_error:null,last_failure_at:null,last_success_at:$last_success_at,next_retry_epoch:0,circuit_open:false,state_file:$file}')"
+}
+
+record_watch_failure() {
+  local error_code="$1"
+  local classification="$2"
+  local previous
+  local failures
+  local now_epoch
+  local next_retry_epoch
+  local circuit_open=false
+  previous="$(watch_state_json)"
+  failures=$(( $(jq -r '.consecutive_failures // 0' <<<"${previous}") + 1 ))
+  now_epoch="$(date +%s)"
+  next_retry_epoch=$(( now_epoch + FAILURE_COOLDOWN_SECONDS ))
+  if (( failures >= MAX_CONSECUTIVE_FAILURES )); then
+    circuit_open=true
+    next_retry_epoch=0
+  fi
+  write_watch_state "$(jq -cn \
+    --argjson failures "${failures}" \
+    --arg error "${error_code}" \
+    --arg failed_at "$(now_iso)" \
+    --arg last_success_at "$(jq -r '.last_success_at // empty' <<<"${previous}")" \
+    --argjson next_retry_epoch "${next_retry_epoch}" \
+    --argjson circuit_open "${circuit_open}" \
+    --arg file "${WATCH_STATE_FILE}" \
+    '{schema:"mihomo-wifi-watch-state/v1",consecutive_failures:$failures,last_error:$error,last_failure_at:$failed_at,last_success_at:(if $last_success_at=="" then null else $last_success_at end),next_retry_epoch:$next_retry_epoch,circuit_open:$circuit_open,state_file:$file}')"
+  if [[ "${circuit_open}" == "true" ]]; then
+    write_operator_mode "manual" "circuit_breaker:${error_code}"
+    append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg classification "${classification}" --arg error "${error_code}" --argjson failures "${failures}" '{timestamp:$timestamp,event:"circuit_breaker_opened",status:"manual_hold",network_class:$classification,error:$error,consecutive_failures:$failures}')"
+    return 2
+  fi
+  append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg classification "${classification}" --arg error "${error_code}" --argjson failures "${failures}" --argjson next_retry_epoch "${next_retry_epoch}" '{timestamp:$timestamp,event:"reconcile_failed",status:"cooldown",network_class:$classification,error:$error,consecutive_failures:$failures,next_retry_epoch:$next_retry_epoch}')"
+  return 0
 }
 
 valid_ssid() {
@@ -461,6 +592,80 @@ event_for_apply() {
   fi
 }
 
+release_mutation_lock() {
+  if [[ "${MUTATION_LOCK_HELD}" -eq 1 && -d "${MUTATION_LOCK_DIR}" ]]; then
+    rm -f -- "${MUTATION_LOCK_DIR}/pid"
+    rmdir "${MUTATION_LOCK_DIR}" 2>/dev/null || true
+    MUTATION_LOCK_HELD=0
+  fi
+}
+
+mutation_lock_is_stale() {
+  local existing_pid="${1:-}"
+  if [[ "${existing_pid}" =~ ^[0-9]+$ ]]; then
+    ! kill -0 "${existing_pid}" 2>/dev/null
+    return
+  fi
+  local age_seconds
+  age_seconds="$(ruby -e 'path=ARGV.fetch(0); puts(File.directory?(path) ? Time.now.to_i-File.mtime(path).to_i : 999)' "${MUTATION_LOCK_DIR}" 2>/dev/null || printf '0')"
+  [[ "${age_seconds}" =~ ^[0-9]+$ ]] && (( age_seconds >= 2 ))
+}
+
+acquire_mutation_lock() {
+  local attempt=0
+  local existing_pid=""
+  mkdir -p "${RUNTIME_DIR}"
+  chmod 700 "${RUNTIME_DIR}" 2>/dev/null || true
+  while (( attempt < 300 )); do
+    if mkdir "${MUTATION_LOCK_DIR}" 2>/dev/null; then
+      printf '%s\n' "${BASHPID:-$$}" >"${MUTATION_LOCK_DIR}/pid"
+      MUTATION_LOCK_HELD=1
+      return 0
+    fi
+    existing_pid=""
+    [[ -f "${MUTATION_LOCK_DIR}/pid" ]] && existing_pid="$(sed -n '1p' "${MUTATION_LOCK_DIR}/pid")"
+    if mutation_lock_is_stale "${existing_pid}"; then
+      rm -f -- "${MUTATION_LOCK_DIR}/pid" 2>/dev/null || true
+      rmdir "${MUTATION_LOCK_DIR}" 2>/dev/null || true
+      continue
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.1
+  done
+  json_error "mutation_lock_timeout" "another route mutation did not finish within 30 seconds"
+  return 1
+}
+
+wait_for_mutation_idle() {
+  local attempt=0
+  local existing_pid=""
+  while [[ -d "${MUTATION_LOCK_DIR}" && "${attempt}" -lt 300 ]]; do
+    existing_pid=""
+    [[ -f "${MUTATION_LOCK_DIR}/pid" ]] && existing_pid="$(sed -n '1p' "${MUTATION_LOCK_DIR}/pid")"
+    if mutation_lock_is_stale "${existing_pid}"; then
+      rm -f -- "${MUTATION_LOCK_DIR}/pid" 2>/dev/null || true
+      rmdir "${MUTATION_LOCK_DIR}" 2>/dev/null || true
+      break
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.1
+  done
+  [[ ! -d "${MUTATION_LOCK_DIR}" ]] || {
+    json_error "pause_inflight_timeout" "manual mode is persisted, but an in-flight mutation did not finish within 30 seconds"
+    return 1
+  }
+}
+
+pause_operator() {
+  write_operator_mode "manual" "${OPERATOR_REASON}" || return 1
+  wait_for_mutation_idle || return 1
+  append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg reason "${OPERATOR_REASON}" '{timestamp:$timestamp,event:"operator_paused",status:"manual_hold",reason:$reason}')"
+  jq -cn \
+    --argjson operator "$(operator_state_json)" \
+    --argjson watch "$(watch_state_json)" \
+    '{status:"paused",readback:"passed",operator:$operator,watch:$watch}'
+}
+
 restore_selections() {
   local active="$1"
   local primary="$2"
@@ -470,18 +675,16 @@ restore_selections() {
   [[ -n "${active}" ]] && select_node "${ACTIVE_GROUP}" "${active}" >/dev/null 2>&1 || true
 }
 
-apply_internal() {
+apply_internal_locked() {
   local identity="${1:-}"
-  [[ "${LIVE}" -eq 1 ]] || {
-    json_error "live_flag_required" "apply requires --live"
-    return 1
-  }
+  require_automation_write_allowed || return 1
   [[ -n "${identity}" ]] || identity="$(identity_internal)" || {
     json_error "network_identity_unresolved" "No fallback is applied when SSID identity is unavailable"
     return 1
   }
 
   ensure_wrapper_loaded || return 1
+  require_automation_write_allowed || return 1
 
   local classification
   local branch_group
@@ -501,6 +704,7 @@ apply_internal() {
     branch_group="${PRIMARY_GROUP}"
     target_node="${PRIMARY_NODE}"
     probe_node_json "${target_node}" >/dev/null || return 1
+    require_automation_write_allowed || return 1
     select_node "${PRIMARY_GROUP}" "${target_node}" || {
       restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
       return 1
@@ -509,12 +713,17 @@ apply_internal() {
     branch_group="${FALLBACK_GROUP}"
     best="$(best_fallback_node_json)" || return 1
     target_node="$(jq -r '.name' <<<"${best}")"
+    require_automation_write_allowed || return 1
     select_node "${FALLBACK_GROUP}" "${target_node}" || {
       restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
       return 1
     }
   fi
 
+  require_automation_write_allowed || {
+    restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+    return 1
+  }
   if ! select_node "${ACTIVE_GROUP}" "${branch_group}"; then
     restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
     json_error "active_group_selection_failed"
@@ -552,6 +761,104 @@ apply_internal() {
     '{status:$status,network_class:$classification,logical_profile:$profile,selected_branch:$branch,selected_node:$node,delay_probe:$probe,http_probe:$http_probe,readback:"passed"}'
 }
 
+apply_internal() {
+  local identity="${1:-}"
+  local output=""
+  local return_code=0
+  [[ "${LIVE}" -eq 1 ]] || {
+    json_error "live_flag_required" "apply requires --live"
+    return 1
+  }
+  acquire_mutation_lock || return 1
+  output="$(apply_internal_locked "${identity}")" || return_code=$?
+  release_mutation_lock
+  [[ -n "${output}" ]] && printf '%s\n' "${output}"
+  return "${return_code}"
+}
+
+resume_operator() {
+  local identity
+  local output=""
+  local return_code=0
+  [[ "${LIVE}" -eq 1 ]] || {
+    json_error "live_flag_required" "resume restores continuous mutation permission and requires --live"
+    return 1
+  }
+  identity="$(identity_internal)" || {
+    write_operator_mode "manual" "resume_failed:network_identity_unresolved"
+    json_error "network_identity_unresolved" "resume failed closed; manual hold remains active"
+    return 1
+  }
+  wait_for_runtime || {
+    write_operator_mode "manual" "resume_failed:mihomo_not_ready"
+    return 1
+  }
+  acquire_mutation_lock || {
+    write_operator_mode "manual" "resume_failed:mutation_lock_timeout"
+    return 1
+  }
+  write_operator_mode "resuming" "${OPERATOR_REASON}" || {
+    release_mutation_lock
+    return 1
+  }
+  output="$(apply_internal_locked "${identity}")" || return_code=$?
+  if [[ "${return_code}" -eq 0 ]]; then
+    reset_watch_failures
+    write_operator_mode "auto" "${OPERATOR_REASON}"
+    append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg reason "${OPERATOR_REASON}" '{timestamp:$timestamp,event:"operator_resumed",status:"auto",reason:$reason,readback:"passed"}')"
+    release_mutation_lock
+    jq -cn \
+      --argjson operator "$(operator_state_json)" \
+      --argjson apply "${output}" \
+      '{status:"resumed",readback:"passed",operator:$operator,apply:$apply}'
+    return 0
+  fi
+  write_operator_mode "manual" "resume_failed:apply_or_readback"
+  append_event "$(jq -cn --arg timestamp "$(now_iso)" '{timestamp:$timestamp,event:"operator_resume_failed",status:"manual_hold"}')"
+  release_mutation_lock
+  json_error "resume_apply_failed" "resume failed closed; manual hold remains active"
+  return "${return_code}"
+}
+
+system_proxy_json() {
+  local output=""
+  local http_enabled=0
+  local https_enabled=0
+  local socks_enabled=0
+  local host=""
+  local port=""
+  if [[ ! -x "/usr/sbin/scutil" ]] || ! output="$(/usr/sbin/scutil --proxy 2>/dev/null)"; then
+    jq -cn '{readable:false,enabled:null,host:null,port:null}'
+    return 0
+  fi
+  http_enabled="$(awk -F ': ' '/HTTPEnable/ {print $2; exit}' <<<"${output}")"
+  https_enabled="$(awk -F ': ' '/HTTPSEnable/ {print $2; exit}' <<<"${output}")"
+  socks_enabled="$(awk -F ': ' '/SOCKSEnable/ {print $2; exit}' <<<"${output}")"
+  host="$(awk -F ': ' '/HTTPSProxy/ {print $2; found=1; exit} /HTTPProxy/ {candidate=$2} END {if (!found && candidate != "") print candidate}' <<<"${output}")"
+  port="$(awk -F ': ' '/HTTPSPort/ {print $2; found=1; exit} /HTTPPort/ {candidate=$2} END {if (!found && candidate != "") print candidate}' <<<"${output}")"
+  [[ "${http_enabled}" =~ ^[01]$ ]] || http_enabled=0
+  [[ "${https_enabled}" =~ ^[01]$ ]] || https_enabled=0
+  [[ "${socks_enabled}" =~ ^[01]$ ]] || socks_enabled=0
+  [[ "${port}" =~ ^[0-9]+$ ]] || port=""
+  jq -cn \
+    --argjson http_enabled "${http_enabled}" \
+    --argjson https_enabled "${https_enabled}" \
+    --argjson socks_enabled "${socks_enabled}" \
+    --arg host "${host}" \
+    --arg port "${port}" \
+    '{readable:true,enabled:($http_enabled==1 or $https_enabled==1 or $socks_enabled==1),http_enabled:($http_enabled==1),https_enabled:($https_enabled==1),socks_enabled:($socks_enabled==1),host:(if $host=="" then null else $host end),port:(if $port=="" then null else ($port|tonumber) end)}'
+}
+
+active_connections_json() {
+  local selected_node="$1"
+  local connections
+  if ! connections="$(mihomo_get "/connections" 2>/dev/null)" || ! jq -e '.connections | type == "array"' >/dev/null 2>&1 <<<"${connections}"; then
+    jq -cn '{readable:false,total:null,through_selected_node:null}'
+    return 0
+  fi
+  jq -c --arg node "${selected_node}" '{readable:true,total:(.connections|length),through_selected_node:(if $node=="" then null else ([.connections[] | select((.chains // []) | index($node) != null)] | length) end)}' <<<"${connections}"
+}
+
 status_json() {
   local identity="null"
   local identity_resolved=false
@@ -559,6 +866,13 @@ status_json() {
   local active_now=""
   local primary_now=""
   local fallback_now=""
+  local selected_node=""
+  local expected_branch=""
+  local policy_consistent="null"
+  local operator
+  local watch_state
+  local system_proxy
+  local connections
   if identity="$(identity_internal 2>/dev/null)"; then
     identity_resolved=true
   fi
@@ -567,7 +881,31 @@ status_json() {
     active_now="$(group_now "${ACTIVE_GROUP}" 2>/dev/null || true)"
     primary_now="$(group_now "${PRIMARY_GROUP}" 2>/dev/null || true)"
     fallback_now="$(group_now "${FALLBACK_GROUP}" 2>/dev/null || true)"
+    if [[ -n "${active_now}" ]]; then
+      selected_node="$(group_now "${active_now}" 2>/dev/null || true)"
+    fi
   fi
+  if [[ "${identity_resolved}" == "true" ]]; then
+    if [[ "$(jq -r '.classification' <<<"${identity}")" == "primary" ]]; then
+      expected_branch="${PRIMARY_GROUP}"
+    else
+      expected_branch="${FALLBACK_GROUP}"
+    fi
+    if [[ "${loaded}" == "true" ]]; then
+      if [[ "${active_now}" == "${expected_branch}" ]]; then
+        policy_consistent=true
+        if [[ "${expected_branch}" == "${PRIMARY_GROUP}" && "${selected_node}" != "${PRIMARY_NODE}" ]]; then
+          policy_consistent=false
+        fi
+      else
+        policy_consistent=false
+      fi
+    fi
+  fi
+  operator="$(operator_state_json)"
+  watch_state="$(watch_state_json)"
+  system_proxy="$(system_proxy_json)"
+  connections="$(active_connections_json "${selected_node}")"
 
   jq -cn \
     --argjson identity_resolved "${identity_resolved}" \
@@ -578,7 +916,14 @@ status_json() {
     --arg active_now "${active_now}" \
     --arg primary_now "${primary_now}" \
     --arg fallback_now "${fallback_now}" \
-    '{network_identity:{resolved:$identity_resolved,classification:(if $identity_resolved then $identity.classification else null end),source:(if $identity_resolved then $identity.source else null end),fail_closed:($identity_resolved|not)},mihomo_ready:$runtime_ready,wrapper_loaded:$wrapper_loaded,active_group:$active_group,selected_branch:(if $active_now=="" then null else $active_now end),primary_node:(if $primary_now=="" then null else $primary_now end),fallback_node:(if $fallback_now=="" then null else $fallback_now end)}'
+    --arg selected_node "${selected_node}" \
+    --arg expected_branch "${expected_branch}" \
+    --argjson policy_consistent "${policy_consistent}" \
+    --argjson operator "${operator}" \
+    --argjson watch "${watch_state}" \
+    --argjson system_proxy "${system_proxy}" \
+    --argjson connections "${connections}" \
+    '{schema:"mihomo-wifi-status/v2",timestamp:(now|todateiso8601),operator:$operator,watch:$watch,network_identity:{resolved:$identity_resolved,classification:(if $identity_resolved then $identity.classification else null end),source:(if $identity_resolved then $identity.source else null end),fail_closed:($identity_resolved|not)},truth:{source:"mihomo_unix_socket_api",confidence:(if $wrapper_loaded then "high" else "unavailable" end),mihomo_ready:$runtime_ready,wrapper_loaded:$wrapper_loaded,active_group:$active_group,actual_branch:(if $active_now=="" then null else $active_now end),actual_node:(if $selected_node=="" then null else $selected_node end),expected_branch:(if $expected_branch=="" then null else $expected_branch end),policy_consistent:$policy_consistent,primary_node:(if $primary_now=="" then null else $primary_now end),fallback_node:(if $fallback_now=="" then null else $fallback_now end),system_proxy:$system_proxy,active_connections:$connections},mihomo_ready:$runtime_ready,wrapper_loaded:$wrapper_loaded,active_group:$active_group,selected_branch:(if $active_now=="" then null else $active_now end),selected_node:(if $selected_node=="" then null else $selected_node end),primary_node:(if $primary_now=="" then null else $primary_now end),fallback_node:(if $fallback_now=="" then null else $fallback_now end)}'
 }
 
 health_json() {
@@ -719,7 +1064,22 @@ watch_loop() {
   local token
   local classification
   local result
+  local mode
+  local state
+  local next_retry_epoch
+  local now_epoch
+  local error_file="${RUNTIME_DIR}/watch-last-error.json"
+  local error_code
   while true; do
+    mode="$(operator_mode)"
+    if [[ "${mode}" != "auto" ]]; then
+      if [[ "${wait_state}" != "operator_${mode}" ]]; then
+        append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg mode "${mode}" '{timestamp:$timestamp,event:"operator_hold",status:"waiting",operator_mode:$mode}')"
+        wait_state="operator_${mode}"
+      fi
+      sleep "${POLL_SECONDS}"
+      continue
+    fi
     if ! identity="$(identity_internal 2>/dev/null)"; then
       if [[ "${wait_state}" != "identity_unresolved" ]]; then
         append_event "$(jq -cn --arg timestamp "$(now_iso)" '{timestamp:$timestamp,event:"identity_unresolved",status:"waiting",fail_closed:true}')"
@@ -739,20 +1099,33 @@ watch_loop() {
     wait_state="ready"
     token="$(jq -r '.token' <<<"${identity}")"
     classification="$(jq -r '.classification' <<<"${identity}")"
+    state="$(watch_state_json)"
+    next_retry_epoch="$(jq -r '.next_retry_epoch // 0' <<<"${state}")"
+    now_epoch="$(date +%s)"
+    if [[ "${next_retry_epoch}" =~ ^[0-9]+$ ]] && (( next_retry_epoch > now_epoch )); then
+      sleep "${POLL_SECONDS}"
+      continue
+    fi
     if [[ "${token}" != "${last_token}" ]] || watch_needs_reconcile "${classification}"; then
       if [[ "${token}" != "${last_token}" ]]; then
         sleep "${SETTLE_SECONDS}"
+        [[ "$(operator_mode)" == "auto" ]] || continue
         identity="$(identity_internal 2>/dev/null)" || {
           sleep "${POLL_SECONDS}"
           continue
         }
         token="$(jq -r '.token' <<<"${identity}")"
+        classification="$(jq -r '.classification' <<<"${identity}")"
       fi
-      if result="$(apply_internal "${identity}" 2>/dev/null)"; then
+      : >"${error_file}"
+      chmod 600 "${error_file}" 2>/dev/null || true
+      if result="$(apply_internal "${identity}" 2>"${error_file}")"; then
         last_token="${token}"
+        reset_watch_failures
       else
-        append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg classification "${classification}" '{timestamp:$timestamp,event:"reconcile_failed",status:"cooldown",network_class:$classification}')"
-        sleep "${FAILURE_COOLDOWN_SECONDS}"
+        error_code="$(jq -r 'select(type == "object" and .error != null) | .error' "${error_file}" 2>/dev/null | tail -n 1)"
+        [[ -n "${error_code}" ]] || error_code="apply_or_readback_failed"
+        record_watch_failure "${error_code}" "${classification}" || true
         continue
       fi
     fi
@@ -807,6 +1180,11 @@ while [[ $# -gt 0 ]]; do
       LIVE=1
       shift
       ;;
+    --reason)
+      [[ $# -ge 2 && -n "${2}" ]] || { printf '%s\n' "error=missing_reason_value" >&2; exit 2; }
+      OPERATOR_REASON="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -841,6 +1219,12 @@ case "${COMMAND}" in
     ;;
   health)
     health_json
+    ;;
+  pause)
+    pause_operator
+    ;;
+  resume)
+    resume_operator
     ;;
   apply)
     [[ "${LIVE}" -eq 1 ]] || { json_error "live_flag_required" "apply requires --live"; exit 1; }

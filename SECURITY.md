@@ -21,6 +21,23 @@ The watcher can change the active Mihomo configuration through a local Unix
 socket. Treat `--live`, LaunchAgent installation, and rollback as privileged
 local operations. Review your local `config/config.json` before enabling them.
 
+Use `./bin/mihomo-wifi-control pause` before manually managing routes in Clash
+Verge. Manual hold is persisted under the private runtime directory and takes
+priority over the watcher. Restoring automatic write permission requires
+`resume --live`; a failed apply or readback returns to manual hold. Repeated
+watcher failures also open a circuit breaker and enter manual hold.
+
+The menu-bar control center runs as the current user and invokes the repository's
+local control scripts. Install it only from a checkout you trust. Its Spotlight
+launcher stores the absolute path to that local control script and private config
+inside the locally built app bundle; those generated app bundles must not be
+committed or redistributed as if they were portable binaries.
+
+Interactive `status`, `health`, and the menu bar intentionally display local
+branch/node names so an operator can verify the real route. Treat copied status
+JSON and screenshots as private operational material even though event logs omit
+node names by default.
+
 An optional `network.identity_script` is executed as the current user. Only
 configure an absolute path to a script you control and have audited.
 
