@@ -20,8 +20,14 @@ fi
 [[ ! -e "${REPO_DIR}/runtime-config.yaml" ]]
 git -C "${REPO_DIR}" check-ignore -q config/config.json
 
-for placeholder in PRIMARY_WIFI PRIMARY_PROFILE PRIMARY_NODE FALLBACK_PROFILE FALLBACK_US_1; do
+for placeholder in PRIMARY_WIFI PRIMARY_PROFILE PRIMARY_NODE FALLBACK_PROFILE_A FALLBACK_PROFILE_B A_US_1 B_US_1; do
   rg -q "${placeholder}" "${REPO_DIR}/config/config.example.json" "${REPO_DIR}/tests/fixtures"
 done
+
+private_identifier_pattern='Mei''tuan|san''kuai|g''kd|双十''一|US-硅''谷|yang''chao'
+if rg -n --hidden --glob '!.git/**' "${private_identifier_pattern}" "${REPO_DIR}" >/dev/null; then
+  printf '%s\n' "private pilot identifier found" >&2
+  exit 1
+fi
 
 printf '%s\n' "PASS test-release-safety"

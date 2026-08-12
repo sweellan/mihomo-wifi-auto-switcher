@@ -1,0 +1,34 @@
+mode: rule
+mixed-port: 7890
+proxies:
+  - name: A_US_1
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+  - name: A_US_2
+    type: socks5
+    server: 198.51.100.11
+    port: 1080
+    dialer-proxy: A_US_1
+  - name: A_SG_1
+    type: socks5
+    server: 198.51.100.12
+    port: 1080
+  - name: A_EU_1
+    type: socks5
+    server: 198.51.100.13
+    port: 1080
+  - name: A_HK_1
+    type: socks5
+    server: 198.51.100.14
+    port: 1080
+  - name: A_QUOTA_INFO
+    type: socks5
+    server: 198.51.100.15
+    port: 1080
+proxy-groups:
+  - name: FALLBACK_A_SELECTOR
+    type: select
+    proxies: [A_US_1, A_US_2, A_SG_1, A_EU_1, A_HK_1, A_QUOTA_INFO]
+rules:
+  - MATCH,FALLBACK_A_SELECTOR

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+export MIHOMO_WIFI_SWITCHER_NOW_EPOCH=1786507200
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${TEST_DIR}/.." && pwd)"
@@ -30,7 +31,7 @@ jq \
   --arg app_data "${TEMP_DIR}/app-data" \
   --arg runtime "${runtime_dir}" \
   --arg socket "${socket_path}" \
-  '.runtime.app_data_dir=$app_data | .runtime.runtime_dir=$runtime | .runtime.core_binary="/usr/bin/true" | .runtime.mihomo_socket=$socket | .probe.require_http_204=false | .watch.poll_seconds=0.2 | .watch.settle_seconds=0 | .watch.ready_retry_seconds=0.2 | .watch.failure_cooldown_seconds=0 | .watch.max_consecutive_failures=2' \
+  '.runtime.app_data_dir=$app_data | .runtime.runtime_dir=$runtime | .runtime.core_binary="/usr/bin/true" | .runtime.mihomo_socket=$socket | .probe.require_http_204=false | .probe.final_attempts=1 | .watch.poll_seconds=0.2 | .watch.settle_seconds=0 | .watch.ready_retry_seconds=0.2 | .watch.failure_cooldown_seconds=0 | .watch.failure_backoff_seconds=[0] | .watch.max_consecutive_failures=2' \
   "${REPO_DIR}/config/config.example.json" >"${TEMP_DIR}/config.json"
 
 FAKE_MIHOMO_FAIL_DELAY_PROBES=1 /usr/bin/python3 "${TEST_DIR}/fixtures/fake-mihomo.py" "${socket_path}" &

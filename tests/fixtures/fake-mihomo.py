@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import socketserver
 import sys
 from http.server import BaseHTTPRequestHandler
@@ -10,39 +11,56 @@ from urllib.parse import unquote, urlparse
 
 SOCKET_PATH = sys.argv[1]
 FAIL_DELAY_PROBES = os.environ.get("FAKE_MIHOMO_FAIL_DELAY_PROBES") == "1"
+UNREACHABLE_PATTERN = re.compile(os.environ.get("FAKE_MIHOMO_UNREACHABLE_PATTERN", r"a^"))
+DEFAULT_DELAYS = {
+    "PRIMARY_NODE": 40,
+    "WIFI-A::A_US_1": 35,
+    "WIFI-A::A_US_2": 40,
+    "WIFI-A::A_SG_1": 25,
+    "WIFI-A::A_EU_1": 45,
+    "WIFI-B::B_US_1": 20,
+    "WIFI-B::B_SG_1": 30,
+    "WIFI-B::B_JP_1": 50,
+}
+DELAYS = {**DEFAULT_DELAYS, **json.loads(os.environ.get("FAKE_MIHOMO_DELAYS_JSON", "{}"))}
+
+
+def selector(members):
+    return {"type": "Selector", "all": members, "now": members[0]}
 
 
 def original_state():
     return {
         "PRIMARY_NODE": {"type": "Socks5"},
-        "PRIMARY_SELECTOR_GROUP": {
-            "type": "Selector",
-            "all": ["PRIMARY_NODE"],
-            "now": "PRIMARY_NODE",
-        },
+        "PRIMARY_SELECTOR_GROUP": selector(["PRIMARY_NODE"]),
     }
 
 
 def runtime_state():
-    return {
-        "PRIMARY_NODE": {"type": "Socks5"},
-        "WIFI-SWITCH::FALLBACK_US_1": {"type": "Socks5"},
-        "__WIFI_SWITCH_PRIMARY__": {
-            "type": "Selector",
-            "all": ["PRIMARY_NODE"],
-            "now": "PRIMARY_NODE",
-        },
-        "__WIFI_SWITCH_FALLBACK__": {
-            "type": "Selector",
-            "all": ["WIFI-SWITCH::FALLBACK_US_1"],
-            "now": "WIFI-SWITCH::FALLBACK_US_1",
-        },
-        "__WIFI_SWITCH_ACTIVE__": {
-            "type": "Selector",
-            "all": ["__WIFI_SWITCH_PRIMARY__", "__WIFI_SWITCH_FALLBACK__"],
-            "now": "__WIFI_SWITCH_PRIMARY__",
-        },
-    }
+    state = {name: {"type": "Socks5"} for name in DEFAULT_DELAYS}
+    state.update(
+        {
+            "__WIFI_SWITCH_PRIMARY__": selector(["PRIMARY_NODE"]),
+            "__WIFI_SWITCH_A_US__": selector(["WIFI-A::A_US_1", "WIFI-A::A_US_2"]),
+            "__WIFI_SWITCH_A_SG__": selector(["WIFI-A::A_SG_1"]),
+            "__WIFI_SWITCH_A_OTHER__": selector(["WIFI-A::A_EU_1"]),
+            "__WIFI_SWITCH_B_US__": selector(["WIFI-B::B_US_1"]),
+            "__WIFI_SWITCH_B_SG__": selector(["WIFI-B::B_SG_1"]),
+            "__WIFI_SWITCH_B_OTHER__": selector(["WIFI-B::B_JP_1"]),
+            "__WIFI_SWITCH_ACTIVE__": selector(
+                [
+                    "__WIFI_SWITCH_PRIMARY__",
+                    "__WIFI_SWITCH_A_US__",
+                    "__WIFI_SWITCH_A_SG__",
+                    "__WIFI_SWITCH_A_OTHER__",
+                    "__WIFI_SWITCH_B_US__",
+                    "__WIFI_SWITCH_B_SG__",
+                    "__WIFI_SWITCH_B_OTHER__",
+                ]
+            ),
+        }
+    )
+    return state
 
 
 STATE = {"proxies": original_state()}
@@ -78,11 +96,10 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path.startswith("/proxies/") and parsed.path.endswith("/delay"):
             encoded_name = parsed.path[len("/proxies/") : -len("/delay")].rstrip("/")
             name = unquote(encoded_name)
-            if FAIL_DELAY_PROBES and name in STATE["proxies"]:
+            if FAIL_DELAY_PROBES or UNREACHABLE_PATTERN.search(name):
                 self.send_json(504, {"error": "synthetic delay timeout"})
-            elif name in STATE["proxies"]:
-                delay = 25 if "FALLBACK" in name else 40
-                self.send_json(200, {"delay": delay})
+            elif name in STATE["proxies"] and name in DELAYS:
+                self.send_json(200, {"delay": DELAYS[name]})
             else:
                 self.send_json(404, {"error": "proxy not found"})
             return

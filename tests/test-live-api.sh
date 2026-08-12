@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+export MIHOMO_WIFI_SWITCHER_NOW_EPOCH=1786507200
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${TEST_DIR}/.." && pwd)"
@@ -38,13 +39,13 @@ primary="$(${REPO_DIR}/bin/mihomo-wifi-switcher apply --live --ssid PRIMARY_WIFI
 jq -e '.status == "applied" and .network_class == "primary" and .selected_branch == "__WIFI_SWITCH_PRIMARY__" and .selected_node == "PRIMARY_NODE" and .readback == "passed"' <<<"${primary}" >/dev/null
 
 fallback="$(${REPO_DIR}/bin/mihomo-wifi-switcher apply --live --ssid PUBLIC_WIFI --config "${TEMP_DIR}/config.json")"
-jq -e '.status == "applied" and .network_class == "other" and .selected_branch == "__WIFI_SWITCH_FALLBACK__" and .selected_node == "WIFI-SWITCH::FALLBACK_US_1" and .delay_probe.delay_ms == 25' <<<"${fallback}" >/dev/null
+jq -e '.status == "applied" and .network_class == "other" and .provider_id == "provider_b" and .region == "us" and .selected_branch == "__WIFI_SWITCH_B_US__" and .selected_node == "WIFI-B::B_US_1" and .delay_probe.delay_ms == 20' <<<"${fallback}" >/dev/null
 
 status="$(${REPO_DIR}/bin/mihomo-wifi-switcher status --ssid PUBLIC_WIFI --config "${TEMP_DIR}/config.json")"
-jq -e '.mihomo_ready == true and .wrapper_loaded == true and .selected_branch == "__WIFI_SWITCH_FALLBACK__"' <<<"${status}" >/dev/null
+jq -e '.mihomo_ready == true and .wrapper_loaded == true and .selected_branch == "__WIFI_SWITCH_B_US__" and .actual_provider_id == "provider_b" and .actual_region == "us" and .quota.preferred_provider_id == "provider_b"' <<<"${status}" >/dev/null
 
 health="$(${REPO_DIR}/bin/mihomo-wifi-switcher health --ssid PUBLIC_WIFI --config "${TEMP_DIR}/config.json")"
-jq -e '.healthy == true and .actual_branch == "__WIFI_SWITCH_FALLBACK__" and .delay_probe.delay_ms == 25' <<<"${health}" >/dev/null
+jq -e '.healthy == true and .actual_branch == "__WIFI_SWITCH_B_US__" and .actual_provider_id == "provider_b" and .actual_region == "us" and .delay_probe.delay_ms == 20' <<<"${health}" >/dev/null
 
 rollback="$(${REPO_DIR}/bin/mihomo-wifi-switcher rollback --live --config "${TEMP_DIR}/config.json")"
 jq -e '.status == "rolled_back" and .original_config_loaded == true and .selector_readback == "passed"' <<<"${rollback}" >/dev/null

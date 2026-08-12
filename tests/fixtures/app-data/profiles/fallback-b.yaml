@@ -1,0 +1,25 @@
+mode: rule
+mixed-port: 7890
+proxies:
+  - name: B_US_1
+    type: socks5
+    server: 203.0.113.10
+    port: 1080
+  - name: B_SG_1
+    type: socks5
+    server: 203.0.113.11
+    port: 1080
+  - name: B_JP_1
+    type: socks5
+    server: 203.0.113.12
+    port: 1080
+  - name: B_Hong_Kong_1
+    type: socks5
+    server: 203.0.113.13
+    port: 1080
+proxy-groups:
+  - name: FALLBACK_B_SELECTOR
+    type: select
+    proxies: [B_US_1, B_SG_1, B_JP_1, B_Hong_Kong_1]
+rules:
+  - MATCH,FALLBACK_B_SELECTOR

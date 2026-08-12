@@ -12,16 +12,16 @@
   -> 固定节点
 
 其他可识别 Wi-Fi
-  -> 备用配置
-  -> 用正则筛候选节点
-  -> 并发探测并选择最快可达节点
+  -> 按新鲜的剩余额度均衡两个备用订阅
+  -> 按美国、新加坡、其他允许地区逐层容灾
+  -> 在每个订阅/地区分支内并发探测并选择可达节点
 ```
 
 本仓库不包含任何真实 Wi-Fi、订阅、节点、服务器、凭据、网络指纹或用户路径。示例和测试数据全部是合成内容。
 
 ## 为什么不直接点击 Clash Verge
 
-UI 自动点击不耐重启，也很难区分“卡片看起来切了”和“实际流量真的走了预期线路”。本项目把两个配置合成一个仅存在于本机 application-data 目录的运行时配置，再通过 Mihomo API 切换内部 selector group。
+UI 自动点击不耐重启，也很难区分“卡片看起来切了”和“实际流量真的走了预期线路”。本项目把主分支与多个订阅/地区备用分支合成一个仅存在于本机 application-data 目录的运行时配置，再通过 Mihomo API 切换内部 selector group。
 
 因此 Clash Verge 可见的 profile 卡片可能不变化。真正的运行时真值是：
 
@@ -52,7 +52,7 @@ UI 自动点击不耐重启，也很难区分“卡片看起来切了”和“�
 
 - macOS
 - Clash Verge Rev，且使用 Mihomo 内核
-- Clash Verge 已缓存两个 remote profile
+- Clash Verge 已缓存一个主 profile 和至少两个备用 remote profile
 - `curl`、`jq`、Ruby
 - LaunchAgent 管理器额外需要 Python 3
 - 可选菜单栏控制中心需要 Xcode Command Line Tools（`swiftc`）
@@ -80,8 +80,11 @@ chmod 600 config/config.json
 - `PRIMARY_PROFILE`：主配置在 Clash Verge 中的名称。
 - `PRIMARY_SELECTOR_GROUP`：包含固定节点的 selector group。
 - `PRIMARY_NODE`：指定 Wi-Fi 下固定选择的节点。
-- `FALLBACK_PROFILE`：提供备用候选节点的配置。
-- `candidate_name_pattern`：筛选备用节点的大小写不敏感正则。
+- `FALLBACK_PROFILE_A`、`FALLBACK_PROFILE_B`：两个参与额度均衡的备用配置。
+- 每个备用配置的稳定 `id`、唯一 `node_prefix` 和三个地区 group 名。
+- `regions.patterns`：识别美国、新加坡节点的正则；未匹配但允许的节点进入 `other`。
+- `regions.excluded_name_pattern`：无论健康与否都不能进入候选集的节点名称正则。
+- `balance.deadband_gib` 和 `balance.emergency_reserve_gib`：分别控制防抖区和独立保命额度。
 
 先用模拟 SSID 验证策略，不碰 Mihomo：
 
@@ -100,6 +103,7 @@ chmod 600 config/config.json
 
 ```bash
 ./bin/mihomo-wifi-switcher apply --live
+./bin/mihomo-wifi-switcher quota
 ./bin/mihomo-wifi-switcher health
 ./bin/mihomo-wifi-switcher status
 ```
@@ -114,6 +118,10 @@ plutil -lint /tmp/mihomo-wifi-auto-switcher.plist
 ```
 
 生成的 LaunchAgent 使用 `RunAtLoad + KeepAlive`。即使 watcher 比 Clash Verge/Mihomo 更早启动，它也会留在进程内等待 Socket/API 就绪，不会因为一个过短的启动窗口就退出。
+
+### 从旧版单备用配置升级
+
+本版本使用配置 schema v2，不会猜测旧的单个 `profiles.fallback` 应该如何映射成两个订阅。请以当前 `config/config.example.json` 为模板：保留并迁移主配置字段，在 `profiles.fallbacks` 下至少增加两个条目，为每个订阅配置唯一 prefix/group，再配置 `balance` 与 `regions`。重新安装或恢复 watcher 前，依次完成 `dry-run`、`prepare` 和一次带读回的 `apply --live`。
 
 可选安装一个可发现的菜单栏控制中心：
 
@@ -207,6 +215,8 @@ macOS 不保证登录项的启动顺序。watcher 可能先启动，而 Mihomo �
 - branch 或固定节点漂移时重新选择；
 - 备用节点从 group 中消失时重新测速选点；
 - profile cache 更新后重新构建运行时配置。
+- 额度元数据变化后重新评估订阅顺序。
+- 周期健康探测失败后重新选择可达线路。
 
 这也解释了为什么“进程启动了”不等于“业务成功”。最终应以 `health` 对 branch、node 和探测结果的读回为准。
 
@@ -231,16 +241,25 @@ macOS 不保证登录项的启动顺序。watcher 可能先启动，而 Mihomo �
 - 自动找不到内核时，可以显式设置 `runtime.core_binary`。
 - `probe.require_http_204` 用 `mixed-port` 做端到端探测；只有探测地址在你的网络不可用时才建议关闭。
 - `watch.failure_cooldown_seconds` 控制一次失败后最早何时允许重试。
+- `watch.failure_backoff_seconds` 可以配置递增退避，例如 30、120、300 秒。
 - `watch.max_consecutive_failures` 控制连续失败多少次后进入持久 manual hold。
+- `balance.metric` 当前固定为 `remaining`，即总额度减上传和下载用量。
+- `balance.deadband_gib` 是防抖区：当前订阅与剩余最多的订阅相差不超过该值时保持当前订阅。
+- `balance.emergency_reserve_gib` 是独立保命额度：低于该值就退出正常均衡，但在未耗尽、未过期且真实节点探测成功时仍可应急救援。
+- 额度来自 Clash Verge 缓存 `profiles.yaml` 的 `extra.upload/download/total/expire` 与 `updated`；项目不抓取订阅商后台。
+- 额度未知或陈旧时不参与正常均衡，但缓存仍存在且节点真实可达时可以作为 emergency-only 候选。
+- `regions.order` 控制地区层级。默认在每个地区内按订阅顺序尝试，因此是“首选订阅美国 → 另一订阅美国 → 首选订阅新加坡……”
+- `regions.excluded_name_pattern` 在 builder 层硬排除。示例排除了香港，用来演示如何禁止与特定应用不兼容的地区。
 - `logging.include_node_names` 默认是 `false`；交互式 `status/health` 仍会显示本机节点读回，因为这是核验真实线路所必需的。
 - 当前只导入备用配置里的 inline `proxies`，尚未支持只通过 proxy provider 暴露的节点。
 
 ## 选点时机与已知边界
 
 - watcher 会按配置轮询，但不是每一轮都重新测速。只有网络身份变化，或发现 wrapper、源 profile、branch、固定节点、候选成员发生漂移时才 apply。
-- 备用分支只并发探测 `candidate_name_pattern` 匹配的候选，并从成功结果里选择延迟最低者。全部 timeout 时本次 apply 失败，不会静默降级到不匹配地区或另一个 profile。
-- 某个备用节点成功选中后，仅仅变慢不会触发持续重新择优；网络变化、wrapper 丢失、源 profile 更新或 selector 漂移才会再次选点。
-- 尚未实现订阅额度/到期感知。额度未知不能伪装成充足，节点 probe 失败也不能单独推断为额度耗尽。
+- 其他 Wi-Fi 先按剩余额度与防抖区决定订阅顺序，再按美国、新加坡、其他允许地区逐层尝试；每个分支内并发测速。
+- 节点迟滞会在当前节点与最快结果的绝对延迟差和倍数都不超阈值时保持当前节点，避免轻微波动造成来回切换。
+- 所有允许地区都 timeout 时，本次 apply 失败并恢复 selector 快照；永远不会进入被排除地区。
+- timeout 只说明节点健康，不代表额度耗尽；额度和可达性始终分层判断。
 - 熔断能限制自动化反复争夺线路，但无法让不可用订阅恢复；它的目标是及时把控制权交还给人。
 - 当前 runtime builder 只导入备用 profile 的 inline `proxies`，尚不支持只通过 proxy provider 暴露的节点。
 
@@ -275,7 +294,7 @@ watcher 会检查 profile cache 的修改时间，发现源文件更新后重建
 ./tests/run-all.sh
 ```
 
-测试只使用合成 profile 和文档专用 IP 段，覆盖：dry-run/fail-closed、runtime builder、API 读回、持久人工接管、恢复失败回退、连续失败熔断、LaunchAgent/控制中心渲染、Swift typecheck 和 release-safety。它不宣称覆盖所有订阅格式，也不能替代你在本机进行一次真实的 Wi-Fi 去程/回程切换验收。
+测试只使用合成 profile 和文档专用 IP 段，覆盖：dry-run/fail-closed、多订阅 runtime builder、排除地区、剩余额度均衡与防抖、美国/新加坡/其他地区容灾、全 timeout 回滚、API 读回、持久人工接管、恢复失败回退、连续失败熔断、LaunchAgent/控制中心渲染、Swift typecheck 和 release-safety。它不宣称覆盖所有订阅格式，也不能替代你在本机进行一次真实的 Wi-Fi 去程/回程切换验收。
 
 ## 发布前隐私检查
 

@@ -36,6 +36,8 @@ PY
 
 /usr/bin/swiftc -typecheck -framework AppKit "${REPO_DIR}/ui/MihomoWifiControlCenter.swift"
 /usr/bin/swiftc -typecheck -framework AppKit "${REPO_DIR}/ui/MihomoWifiLauncher.swift"
+rg -q 'Actual provider:' "${REPO_DIR}/ui/MihomoWifiControlCenter.swift"
+rg -q 'Quota preference:' "${REPO_DIR}/ui/MihomoWifiControlCenter.swift"
 plutil -lint "${REPO_DIR}/config/MihomoWifiControlCenter-Info.plist" "${REPO_DIR}/config/MihomoWifiLauncher-Info.plist" >/dev/null
 "${REPO_DIR}/bin/mihomo-wifi-control" --help | rg -q 'open only reopens the control center; it never resumes automation'
 

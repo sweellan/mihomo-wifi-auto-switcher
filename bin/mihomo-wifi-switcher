@@ -5,6 +5,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BUILDER="${SCRIPT_DIR}/build-runtime-config.rb"
+QUOTA_HELPER="${SCRIPT_DIR}/quota-decision.rb"
 
 COMMAND="status"
 CONFIG_FILE="${MIHOMO_WIFI_SWITCHER_CONFIG:-${REPO_DIR}/config/config.json}"
@@ -22,6 +23,7 @@ usage() {
     "  mihomo-wifi-switcher dry-run [--ssid SSID] [--config PATH]" \
     "  mihomo-wifi-switcher identity [--ssid SSID] [--config PATH]" \
     "  mihomo-wifi-switcher prepare [--live] [--config PATH]" \
+    "  mihomo-wifi-switcher quota [--config PATH]" \
     "  mihomo-wifi-switcher status [--ssid SSID] [--config PATH]" \
     "  mihomo-wifi-switcher health [--ssid SSID] [--config PATH]" \
     "  mihomo-wifi-switcher pause [--reason TEXT] [--config PATH]" \
@@ -78,11 +80,21 @@ load_config() {
   PRIMARY_PROFILE="$(cfg_required '.profiles.primary.name')" || return 1
   PRIMARY_SELECTOR_GROUP="$(cfg_required '.profiles.primary.selector_group')" || return 1
   PRIMARY_NODE="$(cfg_required '.profiles.primary.pinned_node')" || return 1
-  FALLBACK_PROFILE="$(cfg_required '.profiles.fallback.name')" || return 1
-  FALLBACK_PATTERN="$(cfg_required '.profiles.fallback.candidate_name_pattern')" || return 1
   ACTIVE_GROUP="$(cfg_required '.groups.active')" || return 1
   PRIMARY_GROUP="$(cfg_required '.groups.primary')" || return 1
-  FALLBACK_GROUP="$(cfg_required '.groups.fallback')" || return 1
+  jq -e '
+    (.profiles.fallbacks | type == "array" and length >= 2)
+    and (all(.profiles.fallbacks[];
+      (.id | type == "string" and length > 0)
+      and (.name | type == "string" and length > 0)
+      and (.node_prefix | type == "string" and length > 0)
+      and (.groups | type == "object")))
+    and (.regions.order | type == "array" and length > 0 and .[-1] == "other")
+    and (.balance.metric == "remaining")
+  ' "${CONFIG_FILE}" >/dev/null 2>&1 || {
+    json_error "invalid_multi_provider_config" "schema v2 requires profiles.fallbacks, regions, and remaining-quota balance"
+    return 1
+  }
 
   local configured_app_data
   local configured_runtime_dir
@@ -133,12 +145,18 @@ load_config() {
 
   PROBE_URL="$(cfg_required '.probe.url')" || return 1
   PROBE_TIMEOUT_MS="$(cfg_required '.probe.timeout_ms')" || return 1
+  FINAL_PROBE_ATTEMPTS="$(jq -r '.probe.final_attempts // 1' "${CONFIG_FILE}")"
+  FINAL_PROBE_RETRY_SECONDS="$(jq -r '.probe.final_retry_seconds // 0' "${CONFIG_FILE}")"
+  HTTP_PROBE_TIMEOUT_SECONDS="$(jq -r '.probe.http_timeout_seconds // 12' "${CONFIG_FILE}")"
   PROXY_HOST="$(cfg_optional '.probe.proxy_host')"
   [[ -n "${PROXY_HOST}" ]] || PROXY_HOST="127.0.0.1"
   REQUIRE_HTTP_204="$(jq -r 'if .probe | has("require_http_204") then .probe.require_http_204 else true end' "${CONFIG_FILE}")"
   POLL_SECONDS="$(cfg_required '.watch.poll_seconds')" || return 1
   SETTLE_SECONDS="$(cfg_required '.watch.settle_seconds')" || return 1
+  SOURCE_CHECK_SECONDS="$(jq -r '.watch.source_check_seconds // 60' "${CONFIG_FILE}")"
+  HEALTH_CHECK_SECONDS="$(jq -r '.watch.health_check_seconds // 300' "${CONFIG_FILE}")"
   FAILURE_COOLDOWN_SECONDS="$(cfg_required '.watch.failure_cooldown_seconds')" || return 1
+  FAILURE_BACKOFF_JSON="$(jq -c '.watch.failure_backoff_seconds // [.watch.failure_cooldown_seconds]' "${CONFIG_FILE}")"
   MAX_CONSECUTIVE_FAILURES="$(jq -r '.watch.max_consecutive_failures // 3' "${CONFIG_FILE}")"
   READY_RETRY_SECONDS="$(jq -r '.watch.ready_retry_seconds // 2' "${CONFIG_FILE}")"
   READY_TIMEOUT_SECONDS="$(jq -r '.watch.ready_timeout_seconds // 90' "${CONFIG_FILE}")"
@@ -148,7 +166,11 @@ load_config() {
   [[ "${POLL_SECONDS}" =~ ^[0-9]+([.][0-9]+)?$ ]] || { json_error "invalid_poll_seconds"; return 1; }
   [[ "${SETTLE_SECONDS}" =~ ^[0-9]+([.][0-9]+)?$ ]] || { json_error "invalid_settle_seconds"; return 1; }
   [[ "${FAILURE_COOLDOWN_SECONDS}" =~ ^[0-9]+$ ]] || { json_error "invalid_failure_cooldown_seconds"; return 1; }
+  jq -e 'type == "array" and length > 0 and all(.[]; type == "number" and . >= 0)' >/dev/null <<<"${FAILURE_BACKOFF_JSON}" || { json_error "invalid_failure_backoff_seconds"; return 1; }
   [[ "${MAX_CONSECUTIVE_FAILURES}" =~ ^[1-9][0-9]*$ ]] || { json_error "invalid_max_consecutive_failures"; return 1; }
+  [[ "${FINAL_PROBE_ATTEMPTS}" =~ ^[1-9][0-9]*$ ]] || { json_error "invalid_final_probe_attempts"; return 1; }
+  [[ "${SOURCE_CHECK_SECONDS}" =~ ^[1-9][0-9]*$ ]] || { json_error "invalid_source_check_seconds"; return 1; }
+  [[ "${HEALTH_CHECK_SECONDS}" =~ ^[1-9][0-9]*$ ]] || { json_error "invalid_health_check_seconds"; return 1; }
 }
 
 now_iso() {
@@ -253,12 +275,16 @@ record_watch_failure() {
   local previous
   local failures
   local now_epoch
+  local backoff_index
+  local backoff_seconds
   local next_retry_epoch
   local circuit_open=false
   previous="$(watch_state_json)"
   failures=$(( $(jq -r '.consecutive_failures // 0' <<<"${previous}") + 1 ))
   now_epoch="$(date +%s)"
-  next_retry_epoch=$(( now_epoch + FAILURE_COOLDOWN_SECONDS ))
+  backoff_index=$(( failures - 1 ))
+  backoff_seconds="$(jq -r --argjson index "${backoff_index}" 'if $index < length then .[$index] else .[-1] end' <<<"${FAILURE_BACKOFF_JSON}")"
+  next_retry_epoch=$(( now_epoch + backoff_seconds ))
   if (( failures >= MAX_CONSECUTIVE_FAILURES )); then
     circuit_open=true
     next_retry_epoch=0
@@ -373,10 +399,10 @@ dry_run() {
   else
     jq -cn \
       --arg source "$(jq -r '.source' <<<"${identity}")" \
-      --arg profile "${FALLBACK_PROFILE}" \
-      --arg group "${FALLBACK_GROUP}" \
-      --arg pattern "${FALLBACK_PATTERN}" \
-      '{status:"dry-run",identity:{resolved:true,classification:"other",source:$source},plan:{profile:$profile,branch_group:$group,node_strategy:"fastest_reachable",candidate_name_pattern:$pattern},mutation:false}'
+      --argjson providers "$(jq -c '[.profiles.fallbacks[] | {id,name,groups}]' "${CONFIG_FILE}")" \
+      --argjson regions "$(jq -c '.regions.order' "${CONFIG_FILE}")" \
+      --argjson balance "$(jq -c '.balance' "${CONFIG_FILE}")" \
+      '{status:"dry-run",identity:{resolved:true,classification:"other",source:$source},plan:{provider_strategy:"fresh_remaining_quota_with_deadband",region_strategy:"ordered_failover",node_strategy:"fastest_reachable_with_stickiness",providers:$providers,region_order:$regions,balance:$balance,excluded_regions_enforced:true},mutation:false}'
   fi
 }
 
@@ -448,8 +474,56 @@ probe_node_json() {
     '
 }
 
+verified_probe_node_json() {
+  local node="$1"
+  local attempt
+  local output=""
+  for attempt in $(seq 1 "${FINAL_PROBE_ATTEMPTS}"); do
+    if output="$(probe_node_json "${node}" 2>/dev/null)"; then
+      printf '%s\n' "${output}"
+      return 0
+    fi
+    if (( attempt < FINAL_PROBE_ATTEMPTS )); then sleep "${FINAL_PROBE_RETRY_SECONDS}"; fi
+  done
+  return 1
+}
+
+wrapper_group_names_json() {
+  jq -c '[.groups.active,.groups.primary] + [.fallback_profiles[] | . as $provider | .regions | to_entries[] | select(.value > 0) | $provider.groups[.key]] | unique' "${RUNTIME_MANIFEST}"
+}
+
+fallback_group() {
+  local provider_id="$1"
+  local region="$2"
+  jq -er --arg provider "${provider_id}" --arg region "${region}" \
+    '.profiles.fallbacks[] | select(.id == $provider) | .groups[$region]' "${CONFIG_FILE}"
+}
+
+provider_profile() {
+  jq -er --arg provider "$1" '.profiles.fallbacks[] | select(.id == $provider) | .name' "${CONFIG_FILE}"
+}
+
+provider_for_group() {
+  local group="$1"
+  jq -r --arg group "${group}" \
+    '[.profiles.fallbacks[] | select([.groups[]] | index($group)) | .id][0] // empty' "${CONFIG_FILE}"
+}
+
+region_for_group() {
+  local group="$1"
+  jq -r --arg group "${group}" \
+    '[.profiles.fallbacks[] | .groups | to_entries[] | select(.value == $group) | .key][0] // empty' \
+    "${CONFIG_FILE}"
+}
+
 wrapper_loaded() {
-  group_json "${ACTIVE_GROUP}" >/dev/null 2>&1
+  local names
+  local proxies
+  [[ -f "${RUNTIME_MANIFEST}" ]] || return 1
+  [[ "$(jq -r '.schema // empty' "${RUNTIME_MANIFEST}" 2>/dev/null)" == "mihomo-wifi-auto-switcher/runtime-manifest/v2" ]] || return 1
+  proxies="$(all_proxies_json 2>/dev/null)" || return 1
+  names="$(wrapper_group_names_json)"
+  jq -e --argjson names "${names}" '. as $root | [$names[] | $root.proxies[.] != null] | all' >/dev/null <<<"${proxies}"
 }
 
 wrapper_stale() {
@@ -510,7 +584,8 @@ reload_runtime() {
 }
 
 ensure_wrapper_loaded() {
-  if wrapper_loaded && ! wrapper_stale; then
+  local force_refresh="${1:-0}"
+  if [[ "${force_refresh}" -ne 1 ]] && wrapper_loaded && ! wrapper_stale; then
     return 0
   fi
   build_runtime >/dev/null || return 1
@@ -518,36 +593,116 @@ ensure_wrapper_loaded() {
   reload_runtime
 }
 
-best_fallback_node_json() {
+quota_snapshot_json() {
+  local current_provider_id="${1:-}"
+  ruby "${QUOTA_HELPER}" "${APP_DATA_DIR}" "${CONFIG_FILE}" "${current_provider_id}"
+}
+
+selector_snapshot_json() {
+  local proxies
+  local names
+  proxies="$(all_proxies_json)" || return 1
+  names="$(wrapper_group_names_json)"
+  jq -c --argjson names "${names}" '
+    .proxies as $proxies
+    | reduce $names[] as $name ({};
+        if (($proxies[$name].now // "") | length) > 0
+        then .[$name] = $proxies[$name].now
+        else . end)
+  ' <<<"${proxies}"
+}
+
+restore_selections() {
+  local snapshot="$1"
+  local group
+  local node
+  while IFS=$'\t' read -r group node; do
+    [[ -n "${group}" && -n "${node}" ]] || continue
+    select_node "${group}" "${node}" >/dev/null 2>&1 || true
+  done < <(jq -r --arg active "${ACTIVE_GROUP}" 'to_entries[] | select(.key != $active) | [.key,.value] | @tsv' <<<"${snapshot}")
+  node="$(jq -r --arg active "${ACTIVE_GROUP}" '.[$active] // empty' <<<"${snapshot}")"
+  [[ -n "${node}" ]] && select_node "${ACTIVE_GROUP}" "${node}" >/dev/null 2>&1 || true
+}
+
+best_node_in_group_json() {
+  local group="$1"
   local candidates
   local probe_dir
   local index=0
   local node
   local result
-  candidates="$(group_json "${FALLBACK_GROUP}" | jq -r '.all[]')" || return 1
-  [[ -n "${candidates}" ]] || {
-    json_error "no_fallback_candidates"
-    return 1
-  }
-
+  local current
+  local best
+  local chosen
+  local keep_current=false
+  local candidate_count
+  local max_extra
+  local max_ratio
+  local -a probe_pids
+  probe_pids=()
+  candidates="$(group_json "${group}" 2>/dev/null | jq -r '.all[]')" || return 1
+  candidate_count="$(group_json "${group}" 2>/dev/null | jq '.all | length')" || return 1
+  [[ -n "${candidates}" && "${candidate_count}" -gt 0 ]] || return 1
+  current="$(group_now "${group}" 2>/dev/null || true)"
   probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/mihomo-wifi-probe.XXXXXX")" || return 1
   while IFS= read -r node; do
     index=$((index + 1))
     (
       probe_node_json "${node}" >"${probe_dir}/${index}.json" 2>/dev/null || true
     ) &
+    probe_pids[${#probe_pids[@]}]="$!"
   done <<<"${candidates}"
-  wait
-
-  result="$(jq -sc 'sort_by(.delay_ms) | .[0] // empty' "${probe_dir}"/*.json 2>/dev/null || true)"
+  for probe_pid in "${probe_pids[@]}"; do wait "${probe_pid}" 2>/dev/null || true; done
+  result="$(find "${probe_dir}" -type f -name '*.json' -size +0c -print0 | xargs -0 jq -sc 'sort_by(.delay_ms)' 2>/dev/null || true)"
   case "${probe_dir}" in
     "${TMPDIR:-/tmp}"/mihomo-wifi-probe.*) rm -rf -- "${probe_dir}" ;;
   esac
-  [[ -n "${result}" && "${result}" != "null" ]] || {
-    json_error "no_reachable_fallback_candidates"
+  [[ -n "${result}" && "${result}" != "[]" && "${result}" != "null" ]] || return 1
+  best="$(jq -c '.[0]' <<<"${result}")"
+  max_extra="$(jq -r '.node_stickiness.max_extra_delay_ms' "${CONFIG_FILE}")"
+  max_ratio="$(jq -r '.node_stickiness.max_delay_ratio' "${CONFIG_FILE}")"
+  if [[ -n "${current}" ]] && jq -e --arg current "${current}" --argjson extra "${max_extra}" --argjson ratio "${max_ratio}" '
+      .[0].delay_ms as $best
+      | any(.[]; .name == $current and .delay_ms <= ($best + $extra) and .delay_ms <= ($best * $ratio))
+    ' >/dev/null <<<"${result}"; then
+    chosen="$(jq -c --arg current "${current}" '[.[] | select(.name == $current)][0]' <<<"${result}")"
+    keep_current=true
+  else
+    chosen="${best}"
+  fi
+  jq -c --arg group "${group}" --argjson kept_current "${keep_current}" \
+    --argjson best_delay_ms "$(jq -r '.delay_ms' <<<"${best}")" \
+    --argjson candidate_count "${candidate_count}" --argjson reachable_count "$(jq 'length' <<<"${result}")" '
+      . + {group:$group,selection_reason:(if $kept_current then "kept_current_within_stickiness" else "fastest_reachable" end),best_delay_ms:$best_delay_ms,candidate_count:$candidate_count,reachable_count:$reachable_count}
+    ' <<<"${chosen}"
+}
+
+best_fallback_plan_json() {
+  local quota="$1"
+  local region
+  local provider_id
+  local profile
+  local group
+  local result
+  [[ "$(jq '.provider_order | length' <<<"${quota}")" -gt 0 ]] || {
+    json_error "no_quota_eligible_provider"
     return 1
   }
-  printf '%s\n' "${result}"
+  while IFS= read -r region; do
+    while IFS= read -r provider_id; do
+      [[ -n "${provider_id}" ]] || continue
+      group="$(fallback_group "${provider_id}" "${region}" 2>/dev/null || true)"
+      [[ -n "${group}" ]] || continue
+      if result="$(best_node_in_group_json "${group}")"; then
+        profile="$(provider_profile "${provider_id}")"
+        jq -c --arg provider_id "${provider_id}" --arg profile "${profile}" --arg region "${region}" --arg group "${group}" \
+          '. + {provider_id:$provider_id,profile:$profile,region:$region,group:$group}' <<<"${result}"
+        return 0
+      fi
+    done < <(jq -r '.provider_order[]' <<<"${quota}")
+  done < <(jq -r '.regions.order[]' "${CONFIG_FILE}")
+  json_error "no_reachable_fallback_candidates"
+  return 1
 }
 
 proxy_http_probe_json() {
@@ -563,7 +718,7 @@ proxy_http_probe_json() {
     json_error "mixed_port_unavailable"
     return 1
   }
-  timeout_seconds=$(( (PROBE_TIMEOUT_MS + 999) / 1000 ))
+  timeout_seconds="${HTTP_PROBE_TIMEOUT_SECONDS}"
   http_code="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
     --max-time "${timeout_seconds}" \
     --proxy "http://${PROXY_HOST}:${mixed_port}" \
@@ -666,103 +821,126 @@ pause_operator() {
     '{status:"paused",readback:"passed",operator:$operator,watch:$watch}'
 }
 
-restore_selections() {
-  local active="$1"
-  local primary="$2"
-  local fallback="$3"
-  [[ -n "${primary}" ]] && select_node "${PRIMARY_GROUP}" "${primary}" >/dev/null 2>&1 || true
-  [[ -n "${fallback}" ]] && select_node "${FALLBACK_GROUP}" "${fallback}" >/dev/null 2>&1 || true
-  [[ -n "${active}" ]] && select_node "${ACTIVE_GROUP}" "${active}" >/dev/null 2>&1 || true
-}
-
 apply_internal_locked() {
   local identity="${1:-}"
+  local force_refresh="${2:-0}"
   require_automation_write_allowed || return 1
   [[ -n "${identity}" ]] || identity="$(identity_internal)" || {
     json_error "network_identity_unresolved" "No fallback is applied when SSID identity is unavailable"
     return 1
   }
 
-  ensure_wrapper_loaded || return 1
-  require_automation_write_allowed || return 1
-
   local classification
   local branch_group
   local target_node
-  local best
-  local before_active
-  local before_primary
-  local before_fallback
+  local target_profile
+  local provider_id=""
+  local region=""
+  local quota="null"
+  local plan="null"
+  local before_snapshot="{}"
+  local pre_reload_snapshot="{}"
+  local current_branch=""
+  local current_provider=""
   local delay
   local http_probe
   classification="$(jq -r '.classification' <<<"${identity}")"
-  before_active="$(group_now "${ACTIVE_GROUP}" 2>/dev/null || true)"
-  before_primary="$(group_now "${PRIMARY_GROUP}" 2>/dev/null || true)"
-  before_fallback="$(group_now "${FALLBACK_GROUP}" 2>/dev/null || true)"
+
+  if wrapper_loaded; then
+    pre_reload_snapshot="$(selector_snapshot_json 2>/dev/null || printf '{}')"
+  fi
+  ensure_wrapper_loaded "${force_refresh}" || return 1
+  require_automation_write_allowed || return 1
+  if [[ "${pre_reload_snapshot}" != "{}" ]]; then restore_selections "${pre_reload_snapshot}"; fi
+  before_snapshot="$(selector_snapshot_json 2>/dev/null || printf '{}')"
+  current_branch="$(group_now "${ACTIVE_GROUP}" 2>/dev/null || true)"
+  current_provider="$(provider_for_group "${current_branch}")"
 
   if [[ "${classification}" == "primary" ]]; then
     branch_group="${PRIMARY_GROUP}"
     target_node="${PRIMARY_NODE}"
-    probe_node_json "${target_node}" >/dev/null || return 1
-    require_automation_write_allowed || return 1
-    select_node "${PRIMARY_GROUP}" "${target_node}" || {
-      restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+    target_profile="${PRIMARY_PROFILE}"
+    verified_probe_node_json "${target_node}" >/dev/null || {
+      restore_selections "${before_snapshot}"
+      json_error "pinned_node_probe_failed"
       return 1
     }
   else
-    branch_group="${FALLBACK_GROUP}"
-    best="$(best_fallback_node_json)" || return 1
-    target_node="$(jq -r '.name' <<<"${best}")"
-    require_automation_write_allowed || return 1
-    select_node "${FALLBACK_GROUP}" "${target_node}" || {
-      restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+    quota="$(quota_snapshot_json "${current_provider}")" || {
+      restore_selections "${before_snapshot}"
+      json_error "quota_snapshot_failed"
       return 1
     }
+    plan="$(best_fallback_plan_json "${quota}")" || {
+      restore_selections "${before_snapshot}"
+      return 1
+    }
+    branch_group="$(jq -r '.group' <<<"${plan}")"
+    target_node="$(jq -r '.name' <<<"${plan}")"
+    target_profile="$(jq -r '.profile' <<<"${plan}")"
+    provider_id="$(jq -r '.provider_id' <<<"${plan}")"
+    region="$(jq -r '.region' <<<"${plan}")"
   fi
 
   require_automation_write_allowed || {
-    restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+    restore_selections "${before_snapshot}"
     return 1
   }
+  if ! select_node "${branch_group}" "${target_node}"; then
+    restore_selections "${before_snapshot}"
+    json_error "branch_node_selection_failed"
+    return 1
+  fi
   if ! select_node "${ACTIVE_GROUP}" "${branch_group}"; then
-    restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+    restore_selections "${before_snapshot}"
     json_error "active_group_selection_failed"
     return 1
   fi
 
   [[ "$(group_now "${ACTIVE_GROUP}")" == "${branch_group}" ]] || {
-    restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+    restore_selections "${before_snapshot}"
     json_error "active_branch_readback_mismatch"
     return 1
   }
   [[ "$(group_now "${branch_group}")" == "${target_node}" ]] || {
-    restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+    restore_selections "${before_snapshot}"
     json_error "branch_node_readback_mismatch"
     return 1
   }
-  delay="$(probe_node_json "${target_node}")" || {
-    restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+  delay="$(verified_probe_node_json "${target_node}")" || {
+    restore_selections "${before_snapshot}"
+    json_error "final_delay_probe_failed"
     return 1
   }
   http_probe="$(proxy_http_probe_json)" || {
-    restore_selections "${before_active}" "${before_primary}" "${before_fallback}"
+    restore_selections "${before_snapshot}"
     return 1
   }
-  append_event "$(event_for_apply "${classification}" "${target_node}" "$(jq -r '.delay_ms' <<<"${delay}")")"
-
-  jq -cn \
-    --arg status "applied" \
+  local result
+  result="$(jq -cn \
+    --arg timestamp "$(now_iso)" \
     --arg classification "${classification}" \
-    --arg profile "$([[ "${classification}" == "primary" ]] && printf '%s' "${PRIMARY_PROFILE}" || printf '%s' "${FALLBACK_PROFILE}")" \
+    --arg profile "${target_profile}" \
+    --arg provider_id "${provider_id}" \
+    --arg region "${region}" \
     --arg branch "${branch_group}" \
     --arg node "${target_node}" \
     --argjson probe "${delay}" \
     --argjson http_probe "${http_probe}" \
-    '{status:$status,network_class:$classification,logical_profile:$profile,selected_branch:$branch,selected_node:$node,delay_probe:$probe,http_probe:$http_probe,readback:"passed"}'
+    --argjson quota "${quota}" \
+    --argjson plan "${plan}" \
+    '{schema:"mihomo-wifi-apply/v3",timestamp:$timestamp,status:"applied",network_class:$classification,logical_profile:$profile,provider_id:(if $provider_id=="" then null else $provider_id end),region:(if $region=="" then null else $region end),selected_branch:$branch,selected_node:$node,delay_probe:$probe,http_probe:$http_probe,quota_decision:(if $quota==null then null else $quota end),selection_plan:(if $plan==null then null else $plan end),readback:"passed"}')"
+  if [[ "${INCLUDE_NODE_NAMES}" == "true" ]]; then
+    append_event "$(jq -c '{timestamp,event:"reconciled",status,network_class,logical_profile,provider_id,region,selected_branch,selected_node,delay_ms:.delay_probe.delay_ms,quota_preferred_provider:(.quota_decision.preferred_provider_id // null)}' <<<"${result}")"
+  else
+    append_event "$(jq -c '{timestamp,event:"reconciled",status,network_class,logical_profile,provider_id,region,selected_branch,delay_ms:.delay_probe.delay_ms,quota_preferred_provider:(.quota_decision.preferred_provider_id // null)}' <<<"${result}")"
+  fi
+  printf '%s\n' "${result}"
 }
 
 apply_internal() {
   local identity="${1:-}"
+  local force_refresh="${2:-0}"
   local output=""
   local return_code=0
   [[ "${LIVE}" -eq 1 ]] || {
@@ -770,7 +948,7 @@ apply_internal() {
     return 1
   }
   acquire_mutation_lock || return 1
-  output="$(apply_internal_locked "${identity}")" || return_code=$?
+  output="$(apply_internal_locked "${identity}" "${force_refresh}")" || return_code=$?
   release_mutation_lock
   [[ -n "${output}" ]] && printf '%s\n' "${output}"
   return "${return_code}"
@@ -865,9 +1043,12 @@ status_json() {
   local loaded=false
   local active_now=""
   local primary_now=""
-  local fallback_now=""
   local selected_node=""
   local expected_branch=""
+  local actual_provider=""
+  local actual_profile=""
+  local actual_region=""
+  local quota="null"
   local policy_consistent="null"
   local operator
   local watch_state
@@ -880,23 +1061,26 @@ status_json() {
     loaded=true
     active_now="$(group_now "${ACTIVE_GROUP}" 2>/dev/null || true)"
     primary_now="$(group_now "${PRIMARY_GROUP}" 2>/dev/null || true)"
-    fallback_now="$(group_now "${FALLBACK_GROUP}" 2>/dev/null || true)"
     if [[ -n "${active_now}" ]]; then
       selected_node="$(group_now "${active_now}" 2>/dev/null || true)"
+    fi
+    actual_provider="$(provider_for_group "${active_now}")"
+    actual_region="$(region_for_group "${active_now}")"
+    if [[ "${active_now}" == "${PRIMARY_GROUP}" ]]; then
+      actual_profile="${PRIMARY_PROFILE}"
+    elif [[ -n "${actual_provider}" ]]; then
+      actual_profile="$(provider_profile "${actual_provider}")"
     fi
   fi
   if [[ "${identity_resolved}" == "true" ]]; then
     if [[ "$(jq -r '.classification' <<<"${identity}")" == "primary" ]]; then
       expected_branch="${PRIMARY_GROUP}"
-    else
-      expected_branch="${FALLBACK_GROUP}"
     fi
     if [[ "${loaded}" == "true" ]]; then
-      if [[ "${active_now}" == "${expected_branch}" ]]; then
+      if [[ "${expected_branch}" == "${PRIMARY_GROUP}" && "${active_now}" == "${PRIMARY_GROUP}" && "${selected_node}" == "${PRIMARY_NODE}" ]]; then
         policy_consistent=true
-        if [[ "${expected_branch}" == "${PRIMARY_GROUP}" && "${selected_node}" != "${PRIMARY_NODE}" ]]; then
-          policy_consistent=false
-        fi
+      elif [[ -z "${expected_branch}" && -n "${actual_provider}" && -n "${actual_region}" ]]; then
+        policy_consistent=true
       else
         policy_consistent=false
       fi
@@ -906,6 +1090,7 @@ status_json() {
   watch_state="$(watch_state_json)"
   system_proxy="$(system_proxy_json)"
   connections="$(active_connections_json "${selected_node}")"
+  quota="$(quota_snapshot_json "${actual_provider}" 2>/dev/null || printf 'null')"
 
   jq -cn \
     --argjson identity_resolved "${identity_resolved}" \
@@ -915,15 +1100,18 @@ status_json() {
     --arg active_group "${ACTIVE_GROUP}" \
     --arg active_now "${active_now}" \
     --arg primary_now "${primary_now}" \
-    --arg fallback_now "${fallback_now}" \
     --arg selected_node "${selected_node}" \
     --arg expected_branch "${expected_branch}" \
+    --arg actual_provider "${actual_provider}" \
+    --arg actual_profile "${actual_profile}" \
+    --arg actual_region "${actual_region}" \
     --argjson policy_consistent "${policy_consistent}" \
     --argjson operator "${operator}" \
     --argjson watch "${watch_state}" \
     --argjson system_proxy "${system_proxy}" \
     --argjson connections "${connections}" \
-    '{schema:"mihomo-wifi-status/v2",timestamp:(now|todateiso8601),operator:$operator,watch:$watch,network_identity:{resolved:$identity_resolved,classification:(if $identity_resolved then $identity.classification else null end),source:(if $identity_resolved then $identity.source else null end),fail_closed:($identity_resolved|not)},truth:{source:"mihomo_unix_socket_api",confidence:(if $wrapper_loaded then "high" else "unavailable" end),mihomo_ready:$runtime_ready,wrapper_loaded:$wrapper_loaded,active_group:$active_group,actual_branch:(if $active_now=="" then null else $active_now end),actual_node:(if $selected_node=="" then null else $selected_node end),expected_branch:(if $expected_branch=="" then null else $expected_branch end),policy_consistent:$policy_consistent,primary_node:(if $primary_now=="" then null else $primary_now end),fallback_node:(if $fallback_now=="" then null else $fallback_now end),system_proxy:$system_proxy,active_connections:$connections},mihomo_ready:$runtime_ready,wrapper_loaded:$wrapper_loaded,active_group:$active_group,selected_branch:(if $active_now=="" then null else $active_now end),selected_node:(if $selected_node=="" then null else $selected_node end),primary_node:(if $primary_now=="" then null else $primary_now end),fallback_node:(if $fallback_now=="" then null else $fallback_now end)}'
+    --argjson quota "${quota}" \
+    '{schema:"mihomo-wifi-status/v3",timestamp:(now|todateiso8601),operator:$operator,watch:$watch,network_identity:{resolved:$identity_resolved,classification:(if $identity_resolved then $identity.classification else null end),source:(if $identity_resolved then $identity.source else null end),fail_closed:($identity_resolved|not)},truth:{source:"mihomo_unix_socket_api",confidence:(if $wrapper_loaded then "high" else "unavailable" end),mihomo_ready:$runtime_ready,wrapper_loaded:$wrapper_loaded,active_group:$active_group,actual_branch:(if $active_now=="" then null else $active_now end),actual_node:(if $selected_node=="" then null else $selected_node end),actual_provider_id:(if $actual_provider=="" then null else $actual_provider end),actual_profile:(if $actual_profile=="" then null else $actual_profile end),actual_region:(if $actual_region=="" then null else $actual_region end),expected_branch:(if $expected_branch=="" then null else $expected_branch end),policy_consistent:$policy_consistent,primary_node:(if $primary_now=="" then null else $primary_now end),quota:$quota,system_proxy:$system_proxy,active_connections:$connections},quota:$quota,mihomo_ready:$runtime_ready,wrapper_loaded:$wrapper_loaded,active_group:$active_group,selected_branch:(if $active_now=="" then null else $active_now end),selected_node:(if $selected_node=="" then null else $selected_node end),actual_provider_id:(if $actual_provider=="" then null else $actual_provider end),actual_profile:(if $actual_profile=="" then null else $actual_profile end),actual_region:(if $actual_region=="" then null else $actual_region end),primary_node:(if $primary_now=="" then null else $primary_now end)}'
 }
 
 health_json() {
@@ -946,13 +1134,23 @@ health_json() {
     return 1
   }
 
-  if [[ "$(jq -r '.classification' <<<"${identity}")" == "primary" ]]; then
+  local classification
+  local actual_provider=""
+  local actual_region=""
+  local actual_profile=""
+  classification="$(jq -r '.classification' <<<"${identity}")"
+  if [[ "${classification}" == "primary" ]]; then
     expected_branch="${PRIMARY_GROUP}"
-  else
-    expected_branch="${FALLBACK_GROUP}"
+    actual_profile="${PRIMARY_PROFILE}"
   fi
   actual_branch="$(group_now "${ACTIVE_GROUP}" 2>/dev/null || true)"
-  [[ "${actual_branch}" == "${expected_branch}" ]] || {
+  actual_provider="$(provider_for_group "${actual_branch}")"
+  actual_region="$(region_for_group "${actual_branch}")"
+  if [[ "${classification}" == "other" && -n "${actual_provider}" && -n "${actual_region}" ]]; then
+    expected_branch="${actual_branch}"
+    actual_profile="$(provider_profile "${actual_provider}")"
+  fi
+  [[ -n "${expected_branch}" && "${actual_branch}" == "${expected_branch}" ]] || {
     jq -cn --arg expected "${expected_branch}" --arg actual "${actual_branch}" \
       '{healthy:false,status:"failed",reason:"active_branch_mismatch",expected_branch:$expected,actual_branch:$actual}'
     return 1
@@ -971,7 +1169,7 @@ health_json() {
     jq -cn '{healthy:false,status:"failed",reason:"selected_node_not_in_branch"}'
     return 1
   }
-  delay="$(probe_node_json "${actual_node}")" || {
+  delay="$(verified_probe_node_json "${actual_node}")" || {
     jq -cn '{healthy:false,status:"failed",reason:"delay_probe_failed"}'
     return 1
   }
@@ -980,12 +1178,15 @@ health_json() {
     return 1
   }
   jq -cn \
-    --arg classification "$(jq -r '.classification' <<<"${identity}")" \
+    --arg classification "${classification}" \
     --arg branch "${actual_branch}" \
     --arg node "${actual_node}" \
+    --arg provider "${actual_provider}" \
+    --arg profile "${actual_profile}" \
+    --arg region "${actual_region}" \
     --argjson delay "${delay}" \
     --argjson http_probe "${http_probe}" \
-    '{healthy:true,status:"passed",network_class:$classification,actual_branch:$branch,actual_node:$node,delay_probe:$delay,http_probe:$http_probe}'
+    '{healthy:true,status:"passed",network_class:$classification,actual_branch:$branch,actual_node:$node,actual_provider_id:(if $provider=="" then null else $provider end),actual_profile:(if $profile=="" then null else $profile end),actual_region:(if $region=="" then null else $region end),delay_probe:$delay,http_probe:$http_probe}'
 }
 
 watch_needs_reconcile() {
@@ -998,12 +1199,14 @@ watch_needs_reconcile() {
   local actual_node
   if [[ "${classification}" == "primary" ]]; then
     expected_branch="${PRIMARY_GROUP}"
-  else
-    expected_branch="${FALLBACK_GROUP}"
   fi
   actual_branch="$(group_now "${ACTIVE_GROUP}" 2>/dev/null || true)"
-  [[ "${actual_branch}" == "${expected_branch}" ]] || return 0
-  actual_node="$(group_now "${expected_branch}" 2>/dev/null || true)"
+  if [[ "${classification}" == "other" ]]; then
+    [[ -n "$(provider_for_group "${actual_branch}")" ]] || return 0
+    expected_branch="${actual_branch}"
+  fi
+  [[ -n "${expected_branch}" && "${actual_branch}" == "${expected_branch}" ]] || return 0
+  actual_node="$(group_now "${actual_branch}" 2>/dev/null || true)"
   [[ -n "${actual_node}" ]] || return 0
   if [[ "${classification}" == "primary" && "${actual_node}" != "${PRIMARY_NODE}" ]]; then
     return 0
@@ -1059,6 +1262,10 @@ watch_loop() {
   append_event "$(jq -cn --arg timestamp "$(now_iso)" '{timestamp:$timestamp,event:"watch_started",status:"running"}')"
 
   local last_token=""
+  local last_quota_signature=""
+  local last_node_signature=""
+  local last_source_check_epoch=0
+  local last_health_check_epoch=0
   local wait_state=""
   local identity
   local token
@@ -1070,6 +1277,14 @@ watch_loop() {
   local now_epoch
   local error_file="${RUNTIME_DIR}/watch-last-error.json"
   local error_code
+  local current_branch=""
+  local current_provider=""
+  local source_snapshot="null"
+  local quota_signature=""
+  local node_signature=""
+  local need_apply=0
+  local force_refresh=0
+  local network_changed=0
   while true; do
     mode="$(operator_mode)"
     if [[ "${mode}" != "auto" ]]; then
@@ -1102,12 +1317,33 @@ watch_loop() {
     state="$(watch_state_json)"
     next_retry_epoch="$(jq -r '.next_retry_epoch // 0' <<<"${state}")"
     now_epoch="$(date +%s)"
+    current_branch="$(group_now "${ACTIVE_GROUP}" 2>/dev/null || true)"
+    current_provider="$(provider_for_group "${current_branch}")"
+    if (( last_source_check_epoch == 0 || now_epoch - last_source_check_epoch >= SOURCE_CHECK_SECONDS )); then
+      source_snapshot="$(quota_snapshot_json "${current_provider}" 2>/dev/null || printf 'null')"
+      if [[ "${source_snapshot}" != "null" ]]; then
+        quota_signature="$(jq -r '.quota_signature' <<<"${source_snapshot}")"
+        node_signature="$(jq -r '.node_signature' <<<"${source_snapshot}")"
+      fi
+      last_source_check_epoch="${now_epoch}"
+    fi
     if [[ "${next_retry_epoch}" =~ ^[0-9]+$ ]] && (( next_retry_epoch > now_epoch )); then
       sleep "${POLL_SECONDS}"
       continue
     fi
-    if [[ "${token}" != "${last_token}" ]] || watch_needs_reconcile "${classification}"; then
-      if [[ "${token}" != "${last_token}" ]]; then
+    need_apply=0
+    force_refresh=0
+    network_changed=0
+    if [[ "${token}" != "${last_token}" ]]; then need_apply=1; network_changed=1; fi
+    if ! wrapper_loaded || wrapper_stale; then need_apply=1; force_refresh=1; fi
+    if [[ -n "${last_node_signature}" && -n "${node_signature}" && "${node_signature}" != "${last_node_signature}" ]]; then need_apply=1; force_refresh=1; fi
+    if [[ "${classification}" == "other" && -n "${last_quota_signature}" && -n "${quota_signature}" && "${quota_signature}" != "${last_quota_signature}" ]]; then need_apply=1; fi
+    if watch_needs_reconcile "${classification}"; then need_apply=1; fi
+    if (( last_health_check_epoch == 0 || now_epoch - last_health_check_epoch >= HEALTH_CHECK_SECONDS )); then
+      if health_json >/dev/null 2>&1; then last_health_check_epoch="${now_epoch}"; else need_apply=1; fi
+    fi
+    if [[ "${need_apply}" -eq 1 ]]; then
+      if [[ "${network_changed}" -eq 1 ]]; then
         sleep "${SETTLE_SECONDS}"
         [[ "$(operator_mode)" == "auto" ]] || continue
         identity="$(identity_internal 2>/dev/null)" || {
@@ -1119,8 +1355,14 @@ watch_loop() {
       fi
       : >"${error_file}"
       chmod 600 "${error_file}" 2>/dev/null || true
-      if result="$(apply_internal "${identity}" 2>"${error_file}")"; then
+      if result="$(apply_internal "${identity}" "${force_refresh}" 2>"${error_file}")"; then
         last_token="${token}"
+        last_health_check_epoch="$(date +%s)"
+        source_snapshot="$(quota_snapshot_json "$(jq -r '.provider_id // empty' <<<"${result}")" 2>/dev/null || printf 'null')"
+        if [[ "${source_snapshot}" != "null" ]]; then
+          last_quota_signature="$(jq -r '.quota_signature' <<<"${source_snapshot}")"
+          last_node_signature="$(jq -r '.node_signature' <<<"${source_snapshot}")"
+        fi
         reset_watch_failures
       else
         error_code="$(jq -r 'select(type == "object" and .error != null) | .error' "${error_file}" 2>/dev/null | tail -n 1)"
@@ -1212,7 +1454,11 @@ case "${COMMAND}" in
       wait_for_runtime || exit 1
       reload_runtime || exit 1
     fi
-    jq -c '{status:"prepared",runtime_config:.runtime_config,fallback_candidate_count:.fallback_profile.candidate_count,rewritten_proxy_rules:.rewritten_proxy_rules}' "${RUNTIME_MANIFEST}"
+    jq -c '{status:"prepared",runtime_config:.runtime_config,fallback_provider_count:(.fallback_profiles|length),fallback_candidate_count:([.fallback_profiles[].included_node_count]|add),rewritten_proxy_rules:.rewritten_proxy_rules}' "${RUNTIME_MANIFEST}"
+    ;;
+  quota)
+    current_branch="$(group_now "${ACTIVE_GROUP}" 2>/dev/null || true)"
+    quota_snapshot_json "$(provider_for_group "${current_branch}")"
     ;;
   status)
     status_json

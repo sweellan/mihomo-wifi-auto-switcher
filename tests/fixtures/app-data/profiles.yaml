@@ -5,8 +5,25 @@ items:
     name: PRIMARY_PROFILE
     file: primary.yaml
     url: https://example.invalid/primary
-  - uid: fallback-fixture
+  - uid: fallback-a-fixture
     type: remote
-    name: FALLBACK_PROFILE
-    file: fallback.yaml
-    url: https://example.invalid/fallback
+    name: FALLBACK_PROFILE_A
+    file: fallback-a.yaml
+    url: https://example.invalid/fallback-a
+    updated: 1786503600
+    extra:
+      upload: 2147483648
+      download: 32212254720
+      total: 107374182400
+      expire: 1893456000
+  - uid: fallback-b-fixture
+    type: remote
+    name: FALLBACK_PROFILE_B
+    file: fallback-b.yaml
+    url: https://example.invalid/fallback-b
+    updated: 1786503600
+    extra:
+      upload: 1073741824
+      download: 10737418240
+      total: 107374182400
+      expire: 1893456000

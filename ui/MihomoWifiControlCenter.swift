@@ -55,6 +55,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dictionary?[key] as? Int
     }
 
+    private func double(_ dictionary: [String: Any]?, _ key: String) -> Double? {
+        if let value = dictionary?[key] as? Double { return value }
+        if let value = dictionary?[key] as? Int { return Double(value) }
+        return nil
+    }
+
     @objc private func refresh() {
         guard !busy else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -96,8 +102,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let modeText = mode == "manual" ? "Manual hold (automation paused)" : "Automatic Wi-Fi policy"
         menu.addItem(disabledItem("Mode: \(modeText)"))
         menu.addItem(disabledItem("Network class: \(string(identity, "classification") ?? "unresolved")"))
+        menu.addItem(disabledItem("Actual profile: \(string(truth, "actual_profile") ?? "unavailable")"))
+        menu.addItem(disabledItem("Actual provider: \(string(truth, "actual_provider_id") ?? "primary / unavailable")"))
+        menu.addItem(disabledItem("Actual region: \(string(truth, "actual_region") ?? "primary / unavailable")"))
         menu.addItem(disabledItem("Actual branch: \(string(truth, "actual_branch") ?? "unavailable")"))
         menu.addItem(disabledItem("Actual node: \(string(truth, "actual_node") ?? "unavailable")"))
+        if let quota = truth?["quota"] as? [String: Any] {
+            menu.addItem(disabledItem("Quota preference: \(string(quota, "preferred_provider_id") ?? "unavailable")"))
+            if let providers = quota["providers"] as? [[String: Any]] {
+                for provider in providers {
+                    let id = string(provider, "id") ?? "provider"
+                    let quotaInfo = provider["quota"] as? [String: Any]
+                    let remaining = double(quotaInfo, "remaining_gib")
+                    let fresh = bool(quotaInfo, "fresh") ?? false
+                    let value = remaining.map { String(format: "%.2f GiB", $0) } ?? "unknown"
+                    menu.addItem(disabledItem("Quota \(id): \(value) / \(fresh ? "fresh" : "stale or unknown")"))
+                }
+            }
+        }
         menu.addItem(disabledItem("Truth: \(string(truth, "source") ?? "unavailable") / \(string(truth, "confidence") ?? "unavailable")"))
         if let failures = int(watch, "consecutive_failures"), failures > 0 {
             menu.addItem(disabledItem("Consecutive failures: \(failures)"))
