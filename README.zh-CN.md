@@ -246,6 +246,8 @@ macOS 不保证登录项的启动顺序。watcher 可能先启动，而 Mihomo �
 - `balance.metric` 当前固定为 `remaining`，即总额度减上传和下载用量。
 - `balance.deadband_gib` 是防抖区：当前订阅与剩余最多的订阅相差不超过该值时保持当前订阅。
 - `balance.emergency_reserve_gib` 是独立保命额度：低于该值就退出正常均衡，但在未耗尽、未过期且真实节点探测成功时仍可应急救援。
+- `profiles.fallbacks[].quota_cycle.next_reset_at` 是可选的人工锚点，不代表服务商返回了精确重置时间。启用 `balance.reset_aware` 后，平时仍按剩余额度均衡；任一订阅进入 `deadband_reference_days` 指定的临近重置窗口后，改按“剩余额度减保命额度，再除以距重置天数”决定优先级，减少即将清零的额度浪费。
+- 标准 `subscription-userinfo` 通常只有上传、下载、总额度和到期日，没有 reset 字段。因此程序会持久保存新鲜额度快照；如果更新后的累计用量出现足够大的回落，就标记为 `usage_drop_observed` 并推算下个月。这只能定位到重置后首次刷新所在日期，不是账务系统的秒级真值。
 - 额度来自 Clash Verge 缓存 `profiles.yaml` 的 `extra.upload/download/total/expire` 与 `updated`；项目不抓取订阅商后台。
 - 额度未知或陈旧时不参与正常均衡，但缓存仍存在且节点真实可达时可以作为 emergency-only 候选。
 - `regions.order` 控制地区层级。默认在每个地区内按订阅顺序尝试，因此是“首选订阅美国 → 另一订阅美国 → 首选订阅新加坡……”
@@ -256,7 +258,7 @@ macOS 不保证登录项的启动顺序。watcher 可能先启动，而 Mihomo �
 ## 选点时机与已知边界
 
 - watcher 会按配置轮询，但不是每一轮都重新测速。只有网络身份变化，或发现 wrapper、源 profile、branch、固定节点、候选成员发生漂移时才 apply。
-- 其他 Wi-Fi 先按剩余额度与防抖区决定订阅顺序，再按美国、新加坡、其他允许地区逐层尝试；每个分支内并发测速。
+- 其他 Wi-Fi 平时按剩余额度与防抖区决定订阅顺序，进入临近重置窗口后按重置压力排序；随后再按美国、新加坡、其他允许地区逐层尝试，每个分支内并发测速。
 - 节点迟滞会在当前节点与最快结果的绝对延迟差和倍数都不超阈值时保持当前节点，避免轻微波动造成来回切换。
 - 所有允许地区都 timeout 时，本次 apply 失败并恢复 selector 快照；永远不会进入被排除地区。
 - timeout 只说明节点健康，不代表额度耗尽；额度和可达性始终分层判断。

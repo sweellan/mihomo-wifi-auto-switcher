@@ -595,7 +595,8 @@ ensure_wrapper_loaded() {
 
 quota_snapshot_json() {
   local current_provider_id="${1:-}"
-  ruby "${QUOTA_HELPER}" "${APP_DATA_DIR}" "${CONFIG_FILE}" "${current_provider_id}"
+  MIHOMO_WIFI_SWITCHER_QUOTA_CYCLE_STATE_FILE="${MIHOMO_WIFI_SWITCHER_QUOTA_CYCLE_STATE_FILE:-${RUNTIME_DIR}/quota-cycle-state.json}" \
+    ruby "${QUOTA_HELPER}" "${APP_DATA_DIR}" "${CONFIG_FILE}" "${current_provider_id}"
 }
 
 selector_snapshot_json() {

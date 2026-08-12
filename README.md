@@ -288,6 +288,8 @@ The script runs as your user. Audit it before enabling it. Do not point this opt
 - `balance.metric` is currently `remaining`: total bytes minus upload and download bytes.
 - `balance.deadband_gib` keeps the current provider when its remaining quota is within the configured gap of the leader, avoiding small-change oscillation.
 - `balance.emergency_reserve_gib` removes a low-reserve provider from normal balancing while retaining it for real-probe emergency rescue until exhausted or expired.
+- `profiles.fallbacks[].quota_cycle.next_reset_at` is an optional operator-provided anchor, not a claim that the provider reported an exact reset timestamp. When `balance.reset_aware.enabled` is true, ordinary days still use remaining-quota balance; inside `deadband_reference_days` of either reset, the switcher prioritizes `(remaining - emergency reserve) / days until reset` so quota that will reset sooner is not unnecessarily stranded.
+- Standard `subscription-userinfo` usually exposes only upload, download, total, and expiry—not reset time. The switcher therefore persists fresh usage snapshots. A sufficiently large counter drop on a newer profile snapshot is recorded as `usage_drop_observed`, and the next monthly reset is projected from that observation. This is bounded to the first refresh date after reset, not second-level billing truth.
 - Quota metadata comes from Clash Verge's cached `profiles.yaml` fields `extra.upload`, `extra.download`, `extra.total`, `extra.expire`, and `updated`. The switcher never scrapes a provider dashboard.
 - Unknown or stale quota is fail-closed for normal balancing, but the provider may remain emergency-only if its cached profile exists and a node passes a real delay probe.
 - `regions.order` defines the region tiers. Provider order is evaluated inside each tier, so the default is preferred-provider US, alternate-provider US, preferred-provider Singapore, and so on.
@@ -298,7 +300,7 @@ The script runs as your user. Audit it before enabling it. Do not point this opt
 ## Selection timing and known limitations
 
 - The watcher polls on the configured interval, but it does not benchmark nodes on every poll. It applies on network-identity change or detected runtime/policy drift.
-- For other Wi-Fi, the switcher first orders providers by remaining quota, with a deadband. It then tries each configured region tier and provider in order. Within a branch it probes candidates concurrently and uses the fastest reachable node.
+- For other Wi-Fi, the switcher normally orders providers by remaining quota with a deadband. Inside the configured pre-reset window it uses reset pressure while preserving an emergency reserve, then tries each configured region tier and provider in order. Within a branch it probes candidates concurrently and uses the fastest reachable node.
 - Node stickiness retains the current node when it is within both the configured absolute delay and ratio of the fastest result. This limits needless selector churn.
 - If every candidate in every allowed region times out, the apply fails and restores the selector snapshot. It never enters an excluded region.
 - A timeout is node-health evidence, not quota evidence. Quota and node reachability remain separate signals.

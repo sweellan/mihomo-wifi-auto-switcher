@@ -14,6 +14,12 @@
         "id": "provider_a",
         "name": "FALLBACK_PROFILE_A",
         "node_prefix": "WIFI-A::",
+        "quota_cycle": {
+          "next_reset_at": "2029-04-20T00:00:00Z",
+          "period_months": 1,
+          "timezone": "UTC",
+          "source": "operator_anchor"
+        },
         "groups": {
           "us": "__WIFI_SWITCH_A_US__",
           "sg": "__WIFI_SWITCH_A_SG__",
@@ -24,6 +30,12 @@
         "id": "provider_b",
         "name": "FALLBACK_PROFILE_B",
         "node_prefix": "WIFI-B::",
+        "quota_cycle": {
+          "next_reset_at": "2029-04-15T00:00:00Z",
+          "period_months": 1,
+          "timezone": "UTC",
+          "source": "operator_anchor"
+        },
         "groups": {
           "us": "__WIFI_SWITCH_B_US__",
           "sg": "__WIFI_SWITCH_B_SG__",
@@ -40,7 +52,14 @@
     "metric": "remaining",
     "deadband_gib": 10,
     "emergency_reserve_gib": 15,
-    "quota_stale_after_seconds": 9000
+    "quota_stale_after_seconds": 9000,
+    "reset_aware": {
+      "enabled": true,
+      "deadband_reference_days": 7,
+      "minimum_days_until_reset": 0.25,
+      "usage_drop_detection_gib": 5,
+      "post_reset_low_watermark_gib": 15
+    }
   },
   "regions": {
     "order": ["us", "sg", "other"],
