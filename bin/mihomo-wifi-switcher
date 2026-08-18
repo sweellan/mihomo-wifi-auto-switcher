@@ -13,6 +13,8 @@ SSID_OVERRIDE=""
 LIVE=0
 WATCH_LOCK_HELD=0
 MUTATION_LOCK_HELD=0
+AUTHORITY_LOCK_HELD=0
+NETWORK_ADAPTER_LOCK_HELD=0
 OPERATOR_REASON="operator-request"
 
 usage() {
@@ -28,6 +30,12 @@ usage() {
     "  mihomo-wifi-switcher health [--ssid SSID] [--config PATH]" \
     "  mihomo-wifi-switcher pause [--reason TEXT] [--config PATH]" \
     "  mihomo-wifi-switcher resume --live [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-switcher pause-route [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-switcher resume-route --live [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-switcher apply-route-once --live [--ssid SSID] [--config PATH]" \
+    "  mihomo-wifi-switcher pause-network [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-switcher resume-network --live [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-switcher apply-network-once --live [--config PATH]" \
     "  mihomo-wifi-switcher apply [--ssid SSID] --live [--config PATH]" \
     "  mihomo-wifi-switcher watch --live [--config PATH]" \
     "  mihomo-wifi-switcher rollback --live [--config PATH]" \
@@ -131,6 +139,9 @@ load_config() {
   MUTATION_LOCK_DIR="${RUNTIME_DIR}/mutation.lock"
   OPERATOR_MODE_FILE="${RUNTIME_DIR}/operator-mode.json"
   WATCH_STATE_FILE="${RUNTIME_DIR}/watch-state.json"
+  NETWORK_WATCH_STATE_FILE="${RUNTIME_DIR}/network-watch-state.json"
+  AUTHORITY_LOCK_DIR="${RUNTIME_DIR}/authority.lock"
+  NETWORK_ADAPTER_LOCK_DIR="${RUNTIME_DIR}/network-adapter.lock"
 
   configured_core_bin="$(cfg_optional '.runtime.core_binary')"
   if [[ -n "${configured_core_bin}" ]]; then
@@ -162,6 +173,10 @@ load_config() {
   READY_TIMEOUT_SECONDS="$(jq -r '.watch.ready_timeout_seconds // 90' "${CONFIG_FILE}")"
   INCLUDE_NODE_NAMES="$(jq -r '.logging.include_node_names // false' "${CONFIG_FILE}")"
   IDENTITY_SCRIPT="$(cfg_optional '.network.identity_script')"
+  NETWORK_ACCESS_ENABLED="$(jq -r 'if (.network_access? | type) == "object" then (.network_access.enabled // false) else false end' "${CONFIG_FILE}")"
+  NETWORK_ADAPTER_PATH="$(jq -r 'if (.network_access? | type) == "object" then (.network_access.adapter_path // empty) else empty end' "${CONFIG_FILE}")"
+  NETWORK_ADAPTER_TIMEOUT_SECONDS="$(jq -r 'if (.network_access? | type) == "object" then (.network_access.command_timeout_seconds // 10) else 10 end' "${CONFIG_FILE}")"
+  NETWORK_ACCESS_CONFIG_ERROR=""
 
   [[ "${POLL_SECONDS}" =~ ^[0-9]+([.][0-9]+)?$ ]] || { json_error "invalid_poll_seconds"; return 1; }
   [[ "${SETTLE_SECONDS}" =~ ^[0-9]+([.][0-9]+)?$ ]] || { json_error "invalid_settle_seconds"; return 1; }
@@ -171,6 +186,14 @@ load_config() {
   [[ "${FINAL_PROBE_ATTEMPTS}" =~ ^[1-9][0-9]*$ ]] || { json_error "invalid_final_probe_attempts"; return 1; }
   [[ "${SOURCE_CHECK_SECONDS}" =~ ^[1-9][0-9]*$ ]] || { json_error "invalid_source_check_seconds"; return 1; }
   [[ "${HEALTH_CHECK_SECONDS}" =~ ^[1-9][0-9]*$ ]] || { json_error "invalid_health_check_seconds"; return 1; }
+  if [[ "${NETWORK_ACCESS_ENABLED}" != "true" && "${NETWORK_ACCESS_ENABLED}" != "false" ]]; then
+    NETWORK_ACCESS_CONFIG_ERROR="enabled_must_be_boolean"
+    NETWORK_ACCESS_ENABLED="false"
+  elif [[ ! "${NETWORK_ADAPTER_TIMEOUT_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
+    NETWORK_ACCESS_CONFIG_ERROR="invalid_command_timeout_seconds"
+  elif [[ "${NETWORK_ACCESS_ENABLED}" == "true" && ( "${NETWORK_ADAPTER_PATH}" != /* || ! -x "${NETWORK_ADAPTER_PATH}" ) ]]; then
+    NETWORK_ACCESS_CONFIG_ERROR="adapter_path_must_be_an_absolute_executable"
+  fi
 }
 
 now_iso() {
@@ -198,39 +221,224 @@ atomic_json_write() {
   chmod 600 "${target}" 2>/dev/null || true
 }
 
-operator_mode() {
-  if [[ -f "${OPERATOR_MODE_FILE}" ]]; then
-    jq -er '.mode | select(. == "auto" or . == "manual" or . == "resuming")' "${OPERATOR_MODE_FILE}" 2>/dev/null || printf 'manual\n'
-  else
-    printf 'auto\n'
+authority_lock_is_stale() {
+  local pid="${1:-}"
+  [[ "${pid}" =~ ^[0-9]+$ ]] || return 0
+  ! kill -0 "${pid}" 2>/dev/null
+}
+
+acquire_authority_lock() {
+  local attempt=0
+  local existing_pid=""
+  mkdir -p "${RUNTIME_DIR}"
+  chmod 700 "${RUNTIME_DIR}" 2>/dev/null || true
+  while (( attempt < 150 )); do
+    if mkdir "${AUTHORITY_LOCK_DIR}" 2>/dev/null; then
+      printf '%s\n' "$$" >"${AUTHORITY_LOCK_DIR}/pid"
+      AUTHORITY_LOCK_HELD=1
+      return 0
+    fi
+    existing_pid=""
+    [[ -f "${AUTHORITY_LOCK_DIR}/pid" ]] && existing_pid="$(sed -n '1p' "${AUTHORITY_LOCK_DIR}/pid")"
+    if authority_lock_is_stale "${existing_pid}"; then
+      rm -f -- "${AUTHORITY_LOCK_DIR}/pid" 2>/dev/null || true
+      rmdir "${AUTHORITY_LOCK_DIR}" 2>/dev/null || true
+      continue
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.02
+  done
+  json_error "authority_lock_timeout" "another control action did not finish within 3 seconds"
+  return 1
+}
+
+release_authority_lock() {
+  if [[ "${AUTHORITY_LOCK_HELD}" -eq 1 && -d "${AUTHORITY_LOCK_DIR}" ]]; then
+    rm -f -- "${AUTHORITY_LOCK_DIR}/pid"
+    rmdir "${AUTHORITY_LOCK_DIR}" 2>/dev/null || true
   fi
+  AUTHORITY_LOCK_HELD=0
+}
+
+authority_state_json() {
+  local configured="${NETWORK_ACCESS_ENABLED}"
+  if [[ -f "${OPERATOR_MODE_FILE}" ]] && jq -e 'type == "object" and (.route_mode == "auto" or .route_mode == "manual" or .route_mode == "resuming") and (.network_mode == "disabled" or .network_mode == "manual" or .network_mode == "auto" or .network_mode == "resuming")' "${OPERATOR_MODE_FILE}" >/dev/null 2>&1; then
+    jq -c --arg file "${OPERATOR_MODE_FILE}" --argjson configured "${configured}" '
+      {
+        schema:"mihomo-wifi-authority/v1",
+        route_mode:.route_mode,
+        route_reason:(.route_reason // .reason // "operator_request"),
+        route_updated_at:(.route_updated_at // .updated_at // null),
+        network_mode:(if $configured then .network_mode else "disabled" end),
+        network_reason:(if $configured then (.network_reason // "operator_request") else "network_access_disabled" end),
+        network_updated_at:(if $configured then (.network_updated_at // null) else null end),
+        persisted:true,
+        mode_file:$file
+      }
+      | . + {
+          mode:.route_mode,
+          reason:.route_reason,
+          updated_at:.route_updated_at,
+          manual_control:(.route_mode != "auto"),
+          automation_allowed:(.route_mode == "auto"),
+          route:{mode:.route_mode,reason:.route_reason,updated_at:.route_updated_at,automation_allowed:(.route_mode == "auto")},
+          network:{mode:.network_mode,reason:.network_reason,updated_at:.network_updated_at,configured:$configured,automation_allowed:(.network_mode == "auto")}
+        }
+    ' "${OPERATOR_MODE_FILE}"
+  elif [[ -f "${OPERATOR_MODE_FILE}" ]] && jq -e 'type == "object" and (.mode == "auto" or .mode == "manual" or .mode == "resuming")' "${OPERATOR_MODE_FILE}" >/dev/null 2>&1; then
+    jq -c --arg file "${OPERATOR_MODE_FILE}" --argjson configured "${configured}" '
+      {
+        schema:"mihomo-wifi-authority/v1",
+        route_mode:.mode,
+        route_reason:(.reason // "legacy_operator_mode"),
+        route_updated_at:(.updated_at // null),
+        network_mode:"disabled",
+        network_reason:"legacy_default_disabled",
+        network_updated_at:null,
+        persisted:true,
+        mode_file:$file
+      }
+      | . + {
+          mode:.route_mode,
+          reason:.route_reason,
+          updated_at:.route_updated_at,
+          manual_control:(.route_mode != "auto"),
+          automation_allowed:(.route_mode == "auto"),
+          route:{mode:.route_mode,reason:.route_reason,updated_at:.route_updated_at,automation_allowed:(.route_mode == "auto")},
+          network:{mode:.network_mode,reason:.network_reason,updated_at:.network_updated_at,configured:$configured,automation_allowed:false}
+        }
+    ' "${OPERATOR_MODE_FILE}"
+  elif [[ -f "${OPERATOR_MODE_FILE}" ]]; then
+    jq -cn --arg file "${OPERATOR_MODE_FILE}" --argjson configured "${configured}" '
+      {
+        schema:"mihomo-wifi-authority/v1",
+        route_mode:"manual",
+        route_reason:"invalid_mode_file_fail_closed",
+        route_updated_at:null,
+        network_mode:"disabled",
+        network_reason:(if $configured then "invalid_mode_file_fail_closed" else "network_access_disabled" end),
+        network_updated_at:null,
+        persisted:true,
+        mode_file:$file
+      }
+      | . + {
+          mode:.route_mode,
+          reason:.route_reason,
+          updated_at:.route_updated_at,
+          manual_control:true,
+          automation_allowed:false,
+          route:{mode:.route_mode,reason:.route_reason,updated_at:.route_updated_at,automation_allowed:false},
+          network:{mode:.network_mode,reason:.network_reason,updated_at:.network_updated_at,configured:$configured,automation_allowed:false}
+        }
+    '
+  else
+    jq -cn --arg file "${OPERATOR_MODE_FILE}" --argjson configured "${configured}" '
+      {
+        schema:"mihomo-wifi-authority/v1",
+        route_mode:"auto",
+        route_reason:"default",
+        route_updated_at:null,
+        network_mode:"disabled",
+        network_reason:(if $configured then "default_disabled_until_explicit_resume" else "network_access_disabled" end),
+        network_updated_at:null,
+        persisted:false,
+        mode_file:$file
+      }
+      | . + {
+          mode:.route_mode,
+          reason:.route_reason,
+          updated_at:.route_updated_at,
+          manual_control:false,
+          automation_allowed:true,
+          route:{mode:.route_mode,reason:.route_reason,updated_at:.route_updated_at,automation_allowed:true},
+          network:{mode:.network_mode,reason:.network_reason,updated_at:.network_updated_at,configured:$configured,automation_allowed:false}
+        }
+    '
+  fi
+}
+
+operator_mode() {
+  authority_state_json | jq -r '.route.mode'
+}
+
+network_mode() {
+  authority_state_json | jq -r '.network.mode'
 }
 
 operator_state_json() {
-  if [[ -f "${OPERATOR_MODE_FILE}" ]] && jq -e 'type == "object" and (.mode == "auto" or .mode == "manual" or .mode == "resuming")' "${OPERATOR_MODE_FILE}" >/dev/null 2>&1; then
-    jq -c '. + {persisted:true,manual_control:(.mode != "auto"),automation_allowed:(.mode == "auto")}' "${OPERATOR_MODE_FILE}"
-  elif [[ -f "${OPERATOR_MODE_FILE}" ]]; then
-    jq -cn --arg file "${OPERATOR_MODE_FILE}" '{schema:"mihomo-wifi-operator-mode/v1",mode:"manual",reason:"invalid_mode_file_fail_closed",updated_at:null,persisted:true,mode_file:$file,manual_control:true,automation_allowed:false}'
-  else
-    jq -cn --arg file "${OPERATOR_MODE_FILE}" '{schema:"mihomo-wifi-operator-mode/v1",mode:"auto",reason:"default",updated_at:null,persisted:false,mode_file:$file,manual_control:false,automation_allowed:true}'
+  authority_state_json
+}
+
+write_authority_state() {
+  local route_mode="$1"
+  local route_reason="$2"
+  local route_updated_at="$3"
+  local next_network_mode="$4"
+  local network_reason="$5"
+  local network_updated_at="$6"
+  local payload
+  payload="$(jq -cn \
+    --arg route_mode "${route_mode}" \
+    --arg route_reason "${route_reason}" \
+    --arg route_updated_at "${route_updated_at}" \
+    --arg network_mode "${next_network_mode}" \
+    --arg network_reason "${network_reason}" \
+    --arg network_updated_at "${network_updated_at}" \
+    --arg file "${OPERATOR_MODE_FILE}" \
+    '{schema:"mihomo-wifi-authority/v1",route_mode:$route_mode,route_reason:$route_reason,route_updated_at:(if $route_updated_at=="" then null else $route_updated_at end),network_mode:$network_mode,network_reason:$network_reason,network_updated_at:(if $network_updated_at=="" then null else $network_updated_at end),mode:$route_mode,reason:$route_reason,updated_at:(if $route_updated_at=="" then null else $route_updated_at end),mode_file:$file}')"
+  atomic_json_write "${OPERATOR_MODE_FILE}" "${payload}"
+}
+
+write_route_mode() {
+  local mode="$1"
+  local reason="$2"
+  local current
+  local current_network_mode
+  local current_network_reason
+  local current_network_updated_at
+  case "${mode}" in
+    auto|manual|resuming) ;;
+    *) json_error "invalid_route_mode" "${mode}"; return 1 ;;
+  esac
+  acquire_authority_lock || return 1
+  current="$(authority_state_json)"
+  current_network_mode="$(jq -r '.network.mode' <<<"${current}")"
+  current_network_reason="$(jq -r '.network.reason' <<<"${current}")"
+  current_network_updated_at="$(jq -r '.network.updated_at // empty' <<<"${current}")"
+  write_authority_state "${mode}" "${reason}" "$(now_iso)" "${current_network_mode}" "${current_network_reason}" "${current_network_updated_at}"
+  local return_code=$?
+  release_authority_lock
+  return "${return_code}"
+}
+
+write_network_mode() {
+  local mode="$1"
+  local reason="$2"
+  local current
+  local current_route_mode
+  local current_route_reason
+  local current_route_updated_at
+  case "${mode}" in
+    disabled|auto|manual|resuming) ;;
+    *) json_error "invalid_network_mode" "${mode}"; return 1 ;;
+  esac
+  if [[ "${mode}" != "disabled" && "${mode}" != "manual" ]]; then
+    [[ "${NETWORK_ACCESS_ENABLED}" == "true" ]] || { json_error "network_access_disabled" "enable network_access before resuming it"; return 1; }
+    [[ -z "${NETWORK_ACCESS_CONFIG_ERROR}" ]] || { json_error "network_adapter_invalid" "${NETWORK_ACCESS_CONFIG_ERROR}"; return 1; }
   fi
+  acquire_authority_lock || return 1
+  current="$(authority_state_json)"
+  current_route_mode="$(jq -r '.route.mode' <<<"${current}")"
+  current_route_reason="$(jq -r '.route.reason' <<<"${current}")"
+  current_route_updated_at="$(jq -r '.route.updated_at // empty' <<<"${current}")"
+  write_authority_state "${current_route_mode}" "${current_route_reason}" "${current_route_updated_at}" "${mode}" "${reason}" "$(now_iso)"
+  local return_code=$?
+  release_authority_lock
+  return "${return_code}"
 }
 
 write_operator_mode() {
-  local mode="$1"
-  local reason="$2"
-  local payload
-  case "${mode}" in
-    auto|manual|resuming) ;;
-    *) json_error "invalid_operator_mode" "${mode}"; return 1 ;;
-  esac
-  payload="$(jq -cn \
-    --arg mode "${mode}" \
-    --arg reason "${reason}" \
-    --arg updated_at "$(now_iso)" \
-    --arg file "${OPERATOR_MODE_FILE}" \
-    '{schema:"mihomo-wifi-operator-mode/v1",mode:$mode,reason:$reason,updated_at:$updated_at,mode_file:$file}')"
-  atomic_json_write "${OPERATOR_MODE_FILE}" "${payload}"
+  write_route_mode "$@"
 }
 
 automation_write_allowed() {
@@ -241,9 +449,15 @@ automation_write_allowed() {
 
 require_automation_write_allowed() {
   automation_write_allowed || {
-    json_error "manual_hold" "automation writes are paused; run resume --live to restore them"
+    json_error "manual_hold" "Mihomo routing automation is paused; run resume-route --live to restore it"
     return 1
   }
+}
+
+require_route_write_allowed() {
+  local allow_manual_once="${1:-false}"
+  [[ "${allow_manual_once}" == "true" ]] && return 0
+  require_automation_write_allowed
 }
 
 watch_state_json() {
@@ -304,6 +518,313 @@ record_watch_failure() {
     return 2
   fi
   append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg classification "${classification}" --arg error "${error_code}" --argjson failures "${failures}" --argjson next_retry_epoch "${next_retry_epoch}" '{timestamp:$timestamp,event:"reconcile_failed",status:"cooldown",network_class:$classification,error:$error,consecutive_failures:$failures,next_retry_epoch:$next_retry_epoch}')"
+  return 0
+}
+
+network_adapter_lock_is_stale() {
+  local pid="${1:-}"
+  [[ "${pid}" =~ ^[0-9]+$ ]] || return 0
+  ! kill -0 "${pid}" 2>/dev/null
+}
+
+acquire_network_adapter_lock() {
+  local attempt=0
+  local existing_pid=""
+  mkdir -p "${RUNTIME_DIR}"
+  chmod 700 "${RUNTIME_DIR}" 2>/dev/null || true
+  while (( attempt < 150 )); do
+    if mkdir "${NETWORK_ADAPTER_LOCK_DIR}" 2>/dev/null; then
+      printf '%s\n' "${BASHPID:-$$}" >"${NETWORK_ADAPTER_LOCK_DIR}/pid"
+      NETWORK_ADAPTER_LOCK_HELD=1
+      return 0
+    fi
+    existing_pid=""
+    [[ -f "${NETWORK_ADAPTER_LOCK_DIR}/pid" ]] && existing_pid="$(sed -n '1p' "${NETWORK_ADAPTER_LOCK_DIR}/pid")"
+    if network_adapter_lock_is_stale "${existing_pid}"; then
+      rm -f -- "${NETWORK_ADAPTER_LOCK_DIR}/pid" 2>/dev/null || true
+      rmdir "${NETWORK_ADAPTER_LOCK_DIR}" 2>/dev/null || true
+      continue
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.02
+  done
+  json_error "network_adapter_lock_timeout" "another network-access adapter action did not finish within 3 seconds"
+  return 1
+}
+
+release_network_adapter_lock() {
+  if [[ "${NETWORK_ADAPTER_LOCK_HELD}" -eq 1 && -d "${NETWORK_ADAPTER_LOCK_DIR}" ]]; then
+    rm -f -- "${NETWORK_ADAPTER_LOCK_DIR}/pid"
+    rmdir "${NETWORK_ADAPTER_LOCK_DIR}" 2>/dev/null || true
+  fi
+  NETWORK_ADAPTER_LOCK_HELD=0
+}
+
+wait_for_network_adapter_idle() {
+  local attempt=0
+  local existing_pid=""
+  while [[ -d "${NETWORK_ADAPTER_LOCK_DIR}" && "${attempt}" -lt 150 ]]; do
+    existing_pid=""
+    [[ -f "${NETWORK_ADAPTER_LOCK_DIR}/pid" ]] && existing_pid="$(sed -n '1p' "${NETWORK_ADAPTER_LOCK_DIR}/pid")"
+    if network_adapter_lock_is_stale "${existing_pid}"; then
+      rm -f -- "${NETWORK_ADAPTER_LOCK_DIR}/pid" 2>/dev/null || true
+      rmdir "${NETWORK_ADAPTER_LOCK_DIR}" 2>/dev/null || true
+      break
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.02
+  done
+  [[ ! -d "${NETWORK_ADAPTER_LOCK_DIR}" ]] || {
+    json_error "network_pause_inflight_timeout" "manual mode is persisted, but an in-flight network adapter action did not finish within 3 seconds"
+    return 1
+  }
+}
+
+network_watch_state_json() {
+  if [[ -f "${NETWORK_WATCH_STATE_FILE}" ]] && jq -e 'type == "object"' "${NETWORK_WATCH_STATE_FILE}" >/dev/null 2>&1; then
+    jq -c '. + {persisted:true}' "${NETWORK_WATCH_STATE_FILE}"
+  else
+    jq -cn --arg file "${NETWORK_WATCH_STATE_FILE}" '{schema:"mihomo-wifi-network-watch-state/v1",consecutive_failures:0,last_error:null,last_failure_at:null,last_success_at:null,next_retry_epoch:0,circuit_open:false,state_file:$file,persisted:false}'
+  fi
+}
+
+write_network_watch_state() {
+  atomic_json_write "${NETWORK_WATCH_STATE_FILE}" "$1"
+}
+
+reset_network_watch_failures() {
+  local last_success_at
+  last_success_at="$(now_iso)"
+  write_network_watch_state "$(jq -cn \
+    --arg last_success_at "${last_success_at}" \
+    --arg file "${NETWORK_WATCH_STATE_FILE}" \
+    '{schema:"mihomo-wifi-network-watch-state/v1",consecutive_failures:0,last_error:null,last_failure_at:null,last_success_at:$last_success_at,next_retry_epoch:0,circuit_open:false,state_file:$file}')"
+}
+
+record_network_watch_failure() {
+  local error_code="$1"
+  local previous
+  local failures
+  local now_epoch
+  local backoff_index
+  local backoff_seconds
+  local next_retry_epoch
+  local circuit_open=false
+  previous="$(network_watch_state_json)"
+  failures=$(( $(jq -r '.consecutive_failures // 0' <<<"${previous}") + 1 ))
+  now_epoch="$(date +%s)"
+  backoff_index=$(( failures - 1 ))
+  backoff_seconds="$(jq -r --argjson index "${backoff_index}" 'if $index < length then .[$index] else .[-1] end' <<<"${FAILURE_BACKOFF_JSON}")"
+  next_retry_epoch=$(( now_epoch + backoff_seconds ))
+  if (( failures >= MAX_CONSECUTIVE_FAILURES )); then
+    circuit_open=true
+    next_retry_epoch=0
+  fi
+  write_network_watch_state "$(jq -cn \
+    --argjson failures "${failures}" \
+    --arg error "${error_code}" \
+    --arg failed_at "$(now_iso)" \
+    --arg last_success_at "$(jq -r '.last_success_at // empty' <<<"${previous}")" \
+    --argjson next_retry_epoch "${next_retry_epoch}" \
+    --argjson circuit_open "${circuit_open}" \
+    --arg file "${NETWORK_WATCH_STATE_FILE}" \
+    '{schema:"mihomo-wifi-network-watch-state/v1",consecutive_failures:$failures,last_error:$error,last_failure_at:$failed_at,last_success_at:(if $last_success_at=="" then null else $last_success_at end),next_retry_epoch:$next_retry_epoch,circuit_open:$circuit_open,state_file:$file}')"
+  if [[ "${circuit_open}" == "true" ]]; then
+    write_network_mode "manual" "circuit_breaker:${error_code}" || return 1
+    append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg error "${error_code}" --argjson failures "${failures}" '{timestamp:$timestamp,event:"network_access_circuit_breaker_opened",status:"manual_hold",error:$error,consecutive_failures:$failures}')"
+    return 2
+  fi
+  append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg error "${error_code}" --argjson failures "${failures}" --argjson next_retry_epoch "${next_retry_epoch}" '{timestamp:$timestamp,event:"network_access_reconcile_failed",status:"cooldown",error:$error,consecutive_failures:$failures,next_retry_epoch:$next_retry_epoch}')"
+  return 0
+}
+
+network_adapter_contract_valid() {
+  local payload="$1"
+  jq -e '
+    type == "object"
+    and .schema == "mihomo-wifi-network-adapter/v1"
+    and (.readable | type == "boolean")
+    and (.actionable | type == "boolean")
+    and (.consistent | type == "boolean")
+    and has("state")
+    and (.summary | type == "string")
+  ' >/dev/null 2>&1 <<<"${payload}"
+}
+
+network_adapter_call() {
+  local action="$1"
+  [[ -x "/usr/bin/python3" ]] || return 127
+  /usr/bin/python3 - "${NETWORK_ADAPTER_PATH}" "${NETWORK_ADAPTER_TIMEOUT_SECONDS}" "${action}" <<'PY'
+import subprocess
+import sys
+
+path, timeout_text, action = sys.argv[1:]
+arguments = [path, action]
+if action == "apply":
+    arguments.append("--live")
+try:
+    completed = subprocess.run(
+        arguments,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        timeout=int(timeout_text),
+        check=False,
+    )
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+except OSError:
+    sys.exit(125)
+if completed.returncode != 0:
+    sys.exit(126)
+sys.stdout.write(completed.stdout)
+PY
+}
+
+network_adapter_snapshot_json() {
+  local raw=""
+  if [[ "${NETWORK_ACCESS_ENABLED}" != "true" ]]; then
+    jq -cn '{schema:"mihomo-wifi-network-access-adapter-status/v1",configured:false,enabled:false,contract_valid:null,readable:null,actionable:null,consistent:null,state:null,summary:"No network-access adapter is enabled.",error:null}'
+    return 0
+  fi
+  if [[ -n "${NETWORK_ACCESS_CONFIG_ERROR}" ]]; then
+    jq -cn --arg error "${NETWORK_ACCESS_CONFIG_ERROR}" '{schema:"mihomo-wifi-network-access-adapter-status/v1",configured:true,enabled:true,contract_valid:false,readable:null,actionable:null,consistent:null,state:null,summary:"Adapter configuration is invalid.",error:$error}'
+    return 0
+  fi
+  if ! raw="$(network_adapter_call status)"; then
+    jq -cn '{schema:"mihomo-wifi-network-access-adapter-status/v1",configured:true,enabled:true,contract_valid:false,readable:null,actionable:null,consistent:null,state:null,summary:"Adapter status could not be read.",error:"adapter_status_failed"}'
+    return 0
+  fi
+  if ! network_adapter_contract_valid "${raw}"; then
+    jq -cn '{schema:"mihomo-wifi-network-access-adapter-status/v1",configured:true,enabled:true,contract_valid:false,readable:null,actionable:null,consistent:null,state:null,summary:"Adapter returned an invalid contract response.",error:"adapter_status_contract_invalid"}'
+    return 0
+  fi
+  jq -cn --argjson adapter "${raw}" '
+    {
+      schema:"mihomo-wifi-network-access-adapter-status/v1",
+      configured:true,
+      enabled:true,
+      contract_valid:true,
+      readable:$adapter.readable,
+      actionable:$adapter.actionable,
+      consistent:$adapter.consistent,
+      state:$adapter.state,
+      summary:$adapter.summary,
+      error:null
+    }
+  '
+}
+
+network_access_guidance() {
+  local mode="$1"
+  local configured="$2"
+  if [[ "${configured}" != "true" ]]; then
+    printf '%s\n' 'No local adapter is active. Configure one only if you want this controller to manage a separate network-access layer.'
+  elif [[ "${mode}" == "disabled" ]]; then
+    printf '%s\n' 'A local adapter is configured but disabled until you explicitly resume this layer. Use the adapter or its own application for manual changes in the meantime.'
+  elif [[ "${mode}" == "manual" ]]; then
+    printf '%s\n' 'Use the configured adapter or its own application for manual changes; this controller will not call apply while this layer is paused.'
+  else
+    printf '%s\n' 'The local adapter may reconcile network access automatically. Pause this layer before changing the adapter state manually.'
+  fi
+}
+
+route_control_guidance() {
+  local mode="$1"
+  if [[ "${mode}" == "manual" ]]; then
+    printf '%s\n' 'Manage the profile or node in your Mihomo-compatible application. Resume this layer only when Wi-Fi policy should take ownership again.'
+  else
+    printf '%s\n' 'Wi-Fi policy controls the Mihomo profile and node. Pause this layer before making a persistent manual selection in your Mihomo-compatible application.'
+  fi
+}
+
+network_access_status_json() {
+  local authority
+  local adapter
+  local watch
+  local mode
+  authority="$(authority_state_json)"
+  adapter="$(network_adapter_snapshot_json)"
+  watch="$(network_watch_state_json)"
+  mode="$(jq -r '.network.mode' <<<"${authority}")"
+  jq -cn \
+    --argjson authority "${authority}" \
+    --argjson adapter "${adapter}" \
+    --argjson watch "${watch}" \
+    --arg guidance "$(network_access_guidance "${mode}" "${NETWORK_ACCESS_ENABLED}")" \
+    '{schema:"mihomo-wifi-network-access-status/v1",mode:$authority.network.mode,reason:$authority.network.reason,updated_at:$authority.network.updated_at,configured:$authority.network.configured,automation_allowed:$authority.network.automation_allowed,adapter:$adapter,watch:$watch,guidance:$guidance}'
+}
+
+network_apply_locked() {
+  local allow_manual_once="${1:-false}"
+  local mode
+  local before
+  local raw
+  local after
+  mode="$(network_mode)"
+  if [[ "${mode}" != "auto" && "${mode}" != "resuming" && "${allow_manual_once}" != "true" ]]; then
+    json_error "network_manual_hold" "network-access automation is paused; run resume-network --live or apply-network-once --live"
+    return 1
+  fi
+  before="$(network_adapter_snapshot_json)"
+  [[ "$(jq -r '.contract_valid' <<<"${before}")" == "true" ]] || { json_error "network_adapter_contract_invalid" "$(jq -r '.error // "unknown"' <<<"${before}")"; return 1; }
+  [[ "$(jq -r '.readable' <<<"${before}")" == "true" ]] || { json_error "network_adapter_unreadable" "adapter status is not readable; no live mutation was attempted"; return 1; }
+  if [[ "$(jq -r '.consistent' <<<"${before}")" == "true" ]]; then
+    jq -cn --argjson before "${before}" '{schema:"mihomo-wifi-network-access-apply/v1",status:"already_consistent",action:"none",readback:"passed",before:$before,after:$before}'
+    return 0
+  fi
+  [[ "$(jq -r '.actionable' <<<"${before}")" == "true" ]] || { json_error "network_adapter_not_actionable" "adapter does not permit an automatic apply"; return 1; }
+  if ! raw="$(network_adapter_call apply)"; then
+    json_error "network_adapter_apply_failed" "adapter apply --live did not succeed"
+    return 1
+  fi
+  network_adapter_contract_valid "${raw}" || { json_error "network_adapter_apply_contract_invalid"; return 1; }
+  after="$(network_adapter_snapshot_json)"
+  [[ "$(jq -r '.contract_valid' <<<"${after}")" == "true" ]] || { json_error "network_adapter_readback_contract_invalid"; return 1; }
+  [[ "$(jq -r '.readable' <<<"${after}")" == "true" ]] || { json_error "network_adapter_readback_unreadable"; return 1; }
+  [[ "$(jq -r '.consistent' <<<"${after}")" == "true" ]] || { json_error "network_adapter_readback_inconsistent"; return 1; }
+  jq -cn --argjson before "${before}" --argjson after "${after}" '{schema:"mihomo-wifi-network-access-apply/v1",status:"applied",action:"adapter_apply",readback:"passed",before:$before,after:$after}'
+}
+
+network_apply_internal() {
+  local allow_manual_once="${1:-false}"
+  local output=""
+  local return_code=0
+  [[ "${LIVE}" -eq 1 ]] || { json_error "live_flag_required" "network adapter apply requires --live"; return 1; }
+  [[ "${NETWORK_ACCESS_ENABLED}" == "true" ]] || { json_error "network_access_disabled" "network_access is disabled in this configuration"; return 1; }
+  [[ -z "${NETWORK_ACCESS_CONFIG_ERROR}" ]] || { json_error "network_adapter_invalid" "${NETWORK_ACCESS_CONFIG_ERROR}"; return 1; }
+  acquire_network_adapter_lock || return 1
+  output="$(network_apply_locked "${allow_manual_once}")" || return_code=$?
+  release_network_adapter_lock
+  [[ -n "${output}" ]] && printf '%s\n' "${output}"
+  return "${return_code}"
+}
+
+network_reconcile_if_due() {
+  local state
+  local next_retry_epoch
+  local now_epoch
+  local result=""
+  local error_file="${RUNTIME_DIR}/network-watch-last-error.json"
+  local error_code
+  [[ "$(network_mode)" == "auto" ]] || return 0
+  state="$(network_watch_state_json)"
+  next_retry_epoch="$(jq -r '.next_retry_epoch // 0' <<<"${state}")"
+  now_epoch="$(date +%s)"
+  if [[ "${next_retry_epoch}" =~ ^[0-9]+$ ]] && (( next_retry_epoch > now_epoch )); then
+    return 0
+  fi
+  : >"${error_file}"
+  chmod 600 "${error_file}" 2>/dev/null || true
+  if result="$(network_apply_internal false 2>"${error_file}")"; then
+    reset_network_watch_failures
+    append_event "$(jq -cn --arg timestamp "$(now_iso)" --argjson apply "${result}" '{timestamp:$timestamp,event:"network_access_reconciled",status:$apply.status,action:$apply.action,readback:$apply.readback}')"
+    return 0
+  fi
+  error_code="$(jq -r 'select(type == "object" and .error != null) | .error' "${error_file}" 2>/dev/null | tail -n 1)"
+  [[ -n "${error_code}" ]] || error_code="network_adapter_reconcile_failed"
+  record_network_watch_failure "${error_code}" || true
   return 0
 }
 
@@ -812,20 +1333,21 @@ wait_for_mutation_idle() {
   }
 }
 
-pause_operator() {
-  write_operator_mode "manual" "${OPERATOR_REASON}" || return 1
+pause_route_operator() {
+  write_route_mode "manual" "${OPERATOR_REASON}" || return 1
   wait_for_mutation_idle || return 1
-  append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg reason "${OPERATOR_REASON}" '{timestamp:$timestamp,event:"operator_paused",status:"manual_hold",reason:$reason}')"
+  append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg reason "${OPERATOR_REASON}" '{timestamp:$timestamp,event:"route_paused",status:"manual_hold",reason:$reason}')"
   jq -cn \
     --argjson operator "$(operator_state_json)" \
     --argjson watch "$(watch_state_json)" \
-    '{status:"paused",readback:"passed",operator:$operator,watch:$watch}'
+    '{status:"route_paused",readback:"passed",operator:$operator,route:$operator.route,watch:$watch}'
 }
 
 apply_internal_locked() {
   local identity="${1:-}"
   local force_refresh="${2:-0}"
-  require_automation_write_allowed || return 1
+  local allow_manual_once="${3:-false}"
+  require_route_write_allowed "${allow_manual_once}" || return 1
   [[ -n "${identity}" ]] || identity="$(identity_internal)" || {
     json_error "network_identity_unresolved" "No fallback is applied when SSID identity is unavailable"
     return 1
@@ -851,7 +1373,7 @@ apply_internal_locked() {
     pre_reload_snapshot="$(selector_snapshot_json 2>/dev/null || printf '{}')"
   fi
   ensure_wrapper_loaded "${force_refresh}" || return 1
-  require_automation_write_allowed || return 1
+  require_route_write_allowed "${allow_manual_once}" || return 1
   if [[ "${pre_reload_snapshot}" != "{}" ]]; then restore_selections "${pre_reload_snapshot}"; fi
   before_snapshot="$(selector_snapshot_json 2>/dev/null || printf '{}')"
   current_branch="$(group_now "${ACTIVE_GROUP}" 2>/dev/null || true)"
@@ -883,7 +1405,7 @@ apply_internal_locked() {
     region="$(jq -r '.region' <<<"${plan}")"
   fi
 
-  require_automation_write_allowed || {
+  require_route_write_allowed "${allow_manual_once}" || {
     restore_selections "${before_snapshot}"
     return 1
   }
@@ -942,6 +1464,7 @@ apply_internal_locked() {
 apply_internal() {
   local identity="${1:-}"
   local force_refresh="${2:-0}"
+  local allow_manual_once="${3:-false}"
   local output=""
   local return_code=0
   [[ "${LIVE}" -eq 1 ]] || {
@@ -949,54 +1472,198 @@ apply_internal() {
     return 1
   }
   acquire_mutation_lock || return 1
-  output="$(apply_internal_locked "${identity}" "${force_refresh}")" || return_code=$?
+  output="$(apply_internal_locked "${identity}" "${force_refresh}" "${allow_manual_once}")" || return_code=$?
   release_mutation_lock
   [[ -n "${output}" ]] && printf '%s\n' "${output}"
   return "${return_code}"
 }
 
-resume_operator() {
+resume_route_operator() {
   local identity
   local output=""
   local return_code=0
   [[ "${LIVE}" -eq 1 ]] || {
-    json_error "live_flag_required" "resume restores continuous mutation permission and requires --live"
+    json_error "live_flag_required" "resume-route restores continuous Mihomo routing permission and requires --live"
     return 1
   }
   identity="$(identity_internal)" || {
-    write_operator_mode "manual" "resume_failed:network_identity_unresolved"
-    json_error "network_identity_unresolved" "resume failed closed; manual hold remains active"
+    write_route_mode "manual" "resume_failed:network_identity_unresolved"
+    json_error "network_identity_unresolved" "route resume failed closed; route manual hold remains active"
     return 1
   }
   wait_for_runtime || {
-    write_operator_mode "manual" "resume_failed:mihomo_not_ready"
+    write_route_mode "manual" "resume_failed:mihomo_not_ready"
     return 1
   }
   acquire_mutation_lock || {
-    write_operator_mode "manual" "resume_failed:mutation_lock_timeout"
+    write_route_mode "manual" "resume_failed:mutation_lock_timeout"
     return 1
   }
-  write_operator_mode "resuming" "${OPERATOR_REASON}" || {
+  write_route_mode "resuming" "${OPERATOR_REASON}" || {
     release_mutation_lock
     return 1
   }
-  output="$(apply_internal_locked "${identity}")" || return_code=$?
+  output="$(apply_internal_locked "${identity}" 0 false)" || return_code=$?
   if [[ "${return_code}" -eq 0 ]]; then
     reset_watch_failures
-    write_operator_mode "auto" "${OPERATOR_REASON}"
-    append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg reason "${OPERATOR_REASON}" '{timestamp:$timestamp,event:"operator_resumed",status:"auto",reason:$reason,readback:"passed"}')"
+    write_route_mode "auto" "${OPERATOR_REASON}"
+    append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg reason "${OPERATOR_REASON}" '{timestamp:$timestamp,event:"route_resumed",status:"auto",reason:$reason,readback:"passed"}')"
     release_mutation_lock
     jq -cn \
       --argjson operator "$(operator_state_json)" \
       --argjson apply "${output}" \
-      '{status:"resumed",readback:"passed",operator:$operator,apply:$apply}'
+      '{status:"route_resumed",readback:"passed",operator:$operator,route:$operator.route,apply:$apply}'
     return 0
   fi
-  write_operator_mode "manual" "resume_failed:apply_or_readback"
-  append_event "$(jq -cn --arg timestamp "$(now_iso)" '{timestamp:$timestamp,event:"operator_resume_failed",status:"manual_hold"}')"
+  write_route_mode "manual" "resume_failed:apply_or_readback"
+  append_event "$(jq -cn --arg timestamp "$(now_iso)" '{timestamp:$timestamp,event:"route_resume_failed",status:"manual_hold"}')"
   release_mutation_lock
-  json_error "resume_apply_failed" "resume failed closed; manual hold remains active"
+  json_error "route_resume_apply_failed" "route resume failed closed; manual hold remains active"
   return "${return_code}"
+}
+
+pause_network_operator() {
+  if [[ "${NETWORK_ACCESS_ENABLED}" != "true" ]]; then
+    jq -cn \
+      --argjson operator "$(operator_state_json)" \
+      --argjson network_access "$(network_access_status_json)" \
+      '{status:"network_disabled",readback:"passed",operator:$operator,network_access:$network_access}'
+    return 0
+  fi
+  write_network_mode "manual" "${OPERATOR_REASON}" || return 1
+  wait_for_network_adapter_idle || return 1
+  append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg reason "${OPERATOR_REASON}" '{timestamp:$timestamp,event:"network_access_paused",status:"manual_hold",reason:$reason}')"
+  jq -cn \
+    --argjson operator "$(operator_state_json)" \
+    --argjson network_access "$(network_access_status_json)" \
+    '{status:"network_paused",readback:"passed",operator:$operator,network_access:$network_access}'
+}
+
+resume_network_operator() {
+  local output=""
+  local return_code=0
+  [[ "${LIVE}" -eq 1 ]] || {
+    json_error "live_flag_required" "resume-network restores continuous adapter permission and requires --live"
+    return 1
+  }
+  [[ "${NETWORK_ACCESS_ENABLED}" == "true" ]] || {
+    json_error "network_access_disabled" "network_access is disabled in this configuration"
+    return 1
+  }
+  [[ -z "${NETWORK_ACCESS_CONFIG_ERROR}" ]] || {
+    json_error "network_adapter_invalid" "${NETWORK_ACCESS_CONFIG_ERROR}"
+    return 1
+  }
+  write_network_mode "resuming" "${OPERATOR_REASON}" || return 1
+  output="$(network_apply_internal false)" || return_code=$?
+  if [[ "${return_code}" -eq 0 ]]; then
+    reset_network_watch_failures
+    write_network_mode "auto" "${OPERATOR_REASON}" || return 1
+    append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg reason "${OPERATOR_REASON}" --argjson apply "${output}" '{timestamp:$timestamp,event:"network_access_resumed",status:"auto",reason:$reason,action:$apply.action,readback:$apply.readback}')"
+    jq -cn \
+      --argjson operator "$(operator_state_json)" \
+      --argjson network_access "$(network_access_status_json)" \
+      --argjson apply "${output}" \
+      '{status:"network_resumed",readback:"passed",operator:$operator,network_access:$network_access,apply:$apply}'
+    return 0
+  fi
+  write_network_mode "manual" "resume_failed:apply_or_readback" || true
+  append_event "$(jq -cn --arg timestamp "$(now_iso)" '{timestamp:$timestamp,event:"network_access_resume_failed",status:"manual_hold"}')"
+  json_error "network_resume_apply_failed" "network adapter resume failed closed; network manual hold remains active"
+  return "${return_code}"
+}
+
+apply_route_once() {
+  local output=""
+  [[ "${LIVE}" -eq 1 ]] || { json_error "live_flag_required" "apply-route-once requires --live"; return 1; }
+  wait_for_runtime || return 1
+  output="$(apply_internal "" 0 true)" || return $?
+  jq -cn \
+    --argjson operator "$(operator_state_json)" \
+    --argjson apply "${output}" \
+    '{status:"route_applied_once",readback:"passed",operator:$operator,route:$operator.route,apply:$apply}'
+}
+
+apply_network_once() {
+  local output=""
+  output="$(network_apply_internal true)" || return $?
+  append_event "$(jq -cn --arg timestamp "$(now_iso)" --argjson apply "${output}" '{timestamp:$timestamp,event:"network_access_applied_once",status:$apply.status,action:$apply.action,readback:$apply.readback}')"
+  jq -cn \
+    --argjson operator "$(operator_state_json)" \
+    --argjson network_access "$(network_access_status_json)" \
+    --argjson apply "${output}" \
+    '{status:"network_applied_once",readback:"passed",operator:$operator,network_access:$network_access,apply:$apply}'
+}
+
+pause_operator() {
+  local route_result
+  local network_result
+  route_result="$(pause_route_operator)" || return 1
+  network_result="$(pause_network_operator)" || return 1
+  jq -cn \
+    --argjson operator "$(operator_state_json)" \
+    --argjson watch "$(watch_state_json)" \
+    --argjson network_access "$(network_access_status_json)" \
+    --argjson route "$route_result" \
+    --argjson network "$network_result" \
+    '{status:"paused",readback:"passed",operator:$operator,watch:$watch,network_access:$network_access,route:$route,network:$network}'
+}
+
+resume_operator() {
+  local route_result="null"
+  local network_result="null"
+  local route_error=""
+  local network_error=""
+  local route_error_file="${RUNTIME_DIR}/resume-route-last-error.json"
+  local network_error_file="${RUNTIME_DIR}/resume-network-last-error.json"
+  local failed_layers='[]'
+  local partial=false
+  [[ "${LIVE}" -eq 1 ]] || {
+    json_error "live_flag_required" "resume restores continuous automation permission and requires --live"
+    return 1
+  }
+  mkdir -p "${RUNTIME_DIR}"
+  chmod 700 "${RUNTIME_DIR}" 2>/dev/null || true
+  if [[ "${NETWORK_ACCESS_ENABLED}" == "true" ]]; then
+    : >"${network_error_file}"
+    chmod 600 "${network_error_file}" 2>/dev/null || true
+    if ! network_result="$(resume_network_operator 2>"${network_error_file}")"; then
+      network_error="$(jq -r 'select(type == "object" and .error != null) | .error' "${network_error_file}" 2>/dev/null | tail -n 1)"
+      [[ -n "${network_error}" ]] || network_error="network_resume_failed"
+      network_result="$(jq -cn --arg error "${network_error}" --argjson network_access "$(network_access_status_json)" '{status:"network_resume_failed",readback:"failed",error:$error,network_access:$network_access}')"
+      failed_layers='["network_access"]'
+      partial=true
+    fi
+  fi
+  : >"${route_error_file}"
+  chmod 600 "${route_error_file}" 2>/dev/null || true
+  if ! route_result="$(resume_route_operator 2>"${route_error_file}")"; then
+    route_error="$(jq -r 'select(type == "object" and .error != null) | .error' "${route_error_file}" 2>/dev/null | tail -n 1)"
+    [[ -n "${route_error}" ]] || route_error="route_resume_failed"
+    route_result="$(jq -cn --arg error "${route_error}" --argjson route "$(operator_state_json | jq -c '.route')" '{status:"route_resume_failed",readback:"failed",error:$error,route:$route}')"
+    if [[ "${partial}" == "true" ]]; then
+      failed_layers='["network_access","route"]'
+    else
+      failed_layers='["route"]'
+    fi
+    partial=true
+  fi
+  if [[ "${partial}" == "true" ]]; then
+    append_event "$(jq -cn --arg timestamp "$(now_iso)" --argjson failed_layers "${failed_layers}" '{timestamp:$timestamp,event:"global_resume_partial",status:"partial",failed_layers:$failed_layers}')"
+  fi
+  jq -cn \
+    --argjson operator "$(operator_state_json)" \
+    --argjson apply "$(jq -c '.apply // null' <<<"${route_result}")" \
+    --argjson route "${route_result}" \
+    --argjson network "${network_result}" \
+    --argjson network_access "$(network_access_status_json)" \
+    --argjson partial "${partial}" \
+    --argjson failed_layers "${failed_layers}" \
+    '{status:(if $partial then "resume_partial" else "resumed" end),readback:(if $partial then "partial" else "passed" end),operator:$operator,apply:$apply,route:$route,network:$network,network_access:$network_access,failed_layers:$failed_layers}'
+  if [[ "${partial}" == "true" ]]; then
+    return 1
+  fi
+  return 0
 }
 
 system_proxy_json() {
@@ -1053,6 +1720,8 @@ status_json() {
   local policy_consistent="null"
   local operator
   local watch_state
+  local network_access
+  local route_mode_value
   local system_proxy
   local connections
   if identity="$(identity_internal 2>/dev/null)"; then
@@ -1089,6 +1758,8 @@ status_json() {
   fi
   operator="$(operator_state_json)"
   watch_state="$(watch_state_json)"
+  network_access="$(network_access_status_json)"
+  route_mode_value="$(jq -r '.route.mode' <<<"${operator}")"
   system_proxy="$(system_proxy_json)"
   connections="$(active_connections_json "${selected_node}")"
   quota="$(quota_snapshot_json "${actual_provider}" 2>/dev/null || printf 'null')"
@@ -1109,10 +1780,12 @@ status_json() {
     --argjson policy_consistent "${policy_consistent}" \
     --argjson operator "${operator}" \
     --argjson watch "${watch_state}" \
+    --argjson network_access "${network_access}" \
+    --arg route_guidance "$(route_control_guidance "${route_mode_value}")" \
     --argjson system_proxy "${system_proxy}" \
     --argjson connections "${connections}" \
     --argjson quota "${quota}" \
-    '{schema:"mihomo-wifi-status/v3",timestamp:(now|todateiso8601),operator:$operator,watch:$watch,network_identity:{resolved:$identity_resolved,classification:(if $identity_resolved then $identity.classification else null end),source:(if $identity_resolved then $identity.source else null end),fail_closed:($identity_resolved|not)},truth:{source:"mihomo_unix_socket_api",confidence:(if $wrapper_loaded then "high" else "unavailable" end),mihomo_ready:$runtime_ready,wrapper_loaded:$wrapper_loaded,active_group:$active_group,actual_branch:(if $active_now=="" then null else $active_now end),actual_node:(if $selected_node=="" then null else $selected_node end),actual_provider_id:(if $actual_provider=="" then null else $actual_provider end),actual_profile:(if $actual_profile=="" then null else $actual_profile end),actual_region:(if $actual_region=="" then null else $actual_region end),expected_branch:(if $expected_branch=="" then null else $expected_branch end),policy_consistent:$policy_consistent,primary_node:(if $primary_now=="" then null else $primary_now end),quota:$quota,system_proxy:$system_proxy,active_connections:$connections},quota:$quota,mihomo_ready:$runtime_ready,wrapper_loaded:$wrapper_loaded,active_group:$active_group,selected_branch:(if $active_now=="" then null else $active_now end),selected_node:(if $selected_node=="" then null else $selected_node end),actual_provider_id:(if $actual_provider=="" then null else $actual_provider end),actual_profile:(if $actual_profile=="" then null else $actual_profile end),actual_region:(if $actual_region=="" then null else $actual_region end),primary_node:(if $primary_now=="" then null else $primary_now end)}'
+    '{schema:"mihomo-wifi-status/v4",timestamp:(now|todateiso8601),operator:$operator,authority:{route:($operator.route + {guidance:$route_guidance}),network_access:$network_access},route:$operator.route,network_access:$network_access,guidance:{route:$route_guidance,network_access:$network_access.guidance},watch:$watch,network_identity:{resolved:$identity_resolved,classification:(if $identity_resolved then $identity.classification else null end),source:(if $identity_resolved then $identity.source else null end),fail_closed:($identity_resolved|not)},truth:{source:"mihomo_unix_socket_api",confidence:(if $wrapper_loaded then "high" else "unavailable" end),mihomo_ready:$runtime_ready,wrapper_loaded:$wrapper_loaded,active_group:$active_group,actual_branch:(if $active_now=="" then null else $active_now end),actual_node:(if $selected_node=="" then null else $selected_node end),actual_provider_id:(if $actual_provider=="" then null else $actual_provider end),actual_profile:(if $actual_profile=="" then null else $actual_profile end),actual_region:(if $actual_region=="" then null else $actual_region end),expected_branch:(if $expected_branch=="" then null else $expected_branch end),policy_consistent:$policy_consistent,primary_node:(if $primary_now=="" then null else $primary_now end),quota:$quota,system_proxy:$system_proxy,active_connections:$connections},quota:$quota,mihomo_ready:$runtime_ready,wrapper_loaded:$wrapper_loaded,active_group:$active_group,selected_branch:(if $active_now=="" then null else $active_now end),selected_node:(if $selected_node=="" then null else $selected_node end),actual_provider_id:(if $actual_provider=="" then null else $actual_provider end),actual_profile:(if $actual_profile=="" then null else $actual_profile end),actual_region:(if $actual_region=="" then null else $actual_region end),primary_node:(if $primary_now=="" then null else $primary_now end)}'
 }
 
 health_json() {
@@ -1272,7 +1945,8 @@ watch_loop() {
   local token
   local classification
   local result
-  local mode
+  local route_mode_value
+  local network_mode_value
   local state
   local next_retry_epoch
   local now_epoch
@@ -1287,11 +1961,15 @@ watch_loop() {
   local force_refresh=0
   local network_changed=0
   while true; do
-    mode="$(operator_mode)"
-    if [[ "${mode}" != "auto" ]]; then
-      if [[ "${wait_state}" != "operator_${mode}" ]]; then
-        append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg mode "${mode}" '{timestamp:$timestamp,event:"operator_hold",status:"waiting",operator_mode:$mode}')"
-        wait_state="operator_${mode}"
+    route_mode_value="$(operator_mode)"
+    network_mode_value="$(network_mode)"
+    if [[ "${network_mode_value}" == "auto" ]]; then
+      network_reconcile_if_due
+    fi
+    if [[ "${route_mode_value}" != "auto" ]]; then
+      if [[ "${wait_state}" != "route_${route_mode_value}_network_${network_mode_value}" ]]; then
+        append_event "$(jq -cn --arg timestamp "$(now_iso)" --arg route_mode "${route_mode_value}" --arg network_mode "${network_mode_value}" '{timestamp:$timestamp,event:"route_operator_hold",status:"waiting",route_mode:$route_mode,network_mode:$network_mode}')"
+        wait_state="route_${route_mode_value}_network_${network_mode_value}"
       fi
       sleep "${POLL_SECONDS}"
       continue
@@ -1472,6 +2150,24 @@ case "${COMMAND}" in
     ;;
   resume)
     resume_operator
+    ;;
+  pause-route)
+    pause_route_operator
+    ;;
+  resume-route)
+    resume_route_operator
+    ;;
+  apply-route-once)
+    apply_route_once
+    ;;
+  pause-network)
+    pause_network_operator
+    ;;
+  resume-network)
+    resume_network_operator
+    ;;
+  apply-network-once)
+    apply_network_once
     ;;
   apply)
     [[ "${LIVE}" -eq 1 ]] || { json_error "live_flag_required" "apply requires --live"; exit 1; }

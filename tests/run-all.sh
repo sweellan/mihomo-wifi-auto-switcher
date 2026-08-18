@@ -13,6 +13,8 @@ for test_file in \
   "${TEST_DIR}/test-region-failover.sh" \
   "${TEST_DIR}/test-live-api.sh" \
   "${TEST_DIR}/test-operator-control.sh" \
+  "${TEST_DIR}/test-layered-authority.sh" \
+  "${TEST_DIR}/test-layered-circuit-breaker.sh" \
   "${TEST_DIR}/test-cold-start-watch.sh" \
   "${TEST_DIR}/test-circuit-breaker.sh" \
   "${TEST_DIR}/test-launch-agent-render.sh" \

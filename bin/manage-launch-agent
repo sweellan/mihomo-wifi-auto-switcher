@@ -191,6 +191,8 @@ pause_agent() {
   local service_status
   service_status="$(print_status)"
   if [[ "$(jq -r '.operator.mode' <<<"${operator}")" != "manual" ||
+        "$(jq -r '.operator.route.mode' <<<"${operator}")" != "manual" ||
+        "$(jq -r 'if .operator.network.configured then .operator.network.mode == "manual" else .operator.network.mode == "disabled" end' <<<"${operator}")" != "true" ||
         "$(jq -r '.disabled' <<<"${service_status}")" != "true" ||
         "$(jq -r '.loaded' <<<"${service_status}")" != "false" ]]; then
     json_error "pause_readback_failed"
@@ -209,16 +211,30 @@ resume_agent() {
     launchctl bootstrap "${DOMAIN}" "${PLIST_PATH}" || return 1
   fi
   local operator
-  if ! operator="$("${SWITCHER}" resume --live --reason "${REASON}" --config "${CONFIG_FILE}")"; then
+  local resume_exit=0
+  operator="$("${SWITCHER}" resume --live --reason "${REASON}" --config "${CONFIG_FILE}")" || resume_exit=$?
+  local resume_status
+  resume_status="$(jq -r '.status // empty' <<<"${operator}")"
+  if [[ "${resume_exit}" -ne 0 && "${resume_status}" != "resume_partial" ]]; then
     "${SWITCHER}" pause --reason "resume-failed" --config "${CONFIG_FILE}" >/dev/null 2>&1 || true
     launchctl disable "${SERVICE}" >/dev/null 2>&1 || true
     service_loaded && launchctl bootout "${SERVICE}" >/dev/null 2>&1 || true
     json_error "resume_failed" "manual hold restored and watcher disabled"
     return 1
   fi
+  if [[ "${resume_status}" != "resumed" && "${resume_status}" != "resume_partial" ]]; then
+    "${SWITCHER}" pause --reason "resume-invalid-result" --config "${CONFIG_FILE}" >/dev/null 2>&1 || true
+    launchctl disable "${SERVICE}" >/dev/null 2>&1 || true
+    service_loaded && launchctl bootout "${SERVICE}" >/dev/null 2>&1 || true
+    json_error "resume_invalid_result" "manual hold restored and watcher disabled"
+    return 1
+  fi
   local service_status
   service_status="$(print_status)"
-  jq -cn --argjson operator "${operator}" --argjson launch_agent "${service_status}" '{status:"resumed",readback:"passed",operator:$operator.operator,apply:$operator.apply,launch_agent:$launch_agent}'
+  jq -cn \
+    --argjson operator "${operator}" \
+    --argjson launch_agent "${service_status}" \
+    '{status:(if $operator.status == "resume_partial" then "resumed_partial" else "resumed" end),readback:$operator.readback,operator:$operator.operator,apply:$operator.apply,route:$operator.route,network:$operator.network,network_access:$operator.network_access,failed_layers:($operator.failed_layers // []),launch_agent:$launch_agent}'
 }
 
 stop_agent() {

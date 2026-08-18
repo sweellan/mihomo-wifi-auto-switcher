@@ -4,6 +4,11 @@
 
 Automatically select a Mihomo routing profile and node when your Mac changes Wi-Fi networks. Designed for Clash Verge Rev, controlled entirely through Mihomo's local Unix-socket API—no UI clicking, no fragile screen automation.
 
+The optional second layer is a **local network-access adapter**. It is disabled
+by default and is intentionally generic: this repository does not bundle VPN,
+TUN, system-proxy, browser, corporate-network, or vendor-specific behavior.
+See [the adapter contract](docs/network-access-adapter.md).
+
 The common use case is a laptop that moves between one designated network and other networks:
 
 ```text
@@ -36,8 +41,10 @@ Doing that by clicking profile cards has three problems: it is not restart-safe,
 - The watcher uses a process lock, so a second watcher exits instead of creating competing switch loops.
 - `pause` creates a persistent manual hold that has higher priority than the watcher and survives login/restart.
 - Route mutations use a separate lock: once `pause` returns, no in-flight or new automation write remains.
-- `resume --live` must complete a fresh apply and readback. Failure returns to manual hold.
+- `resume --live` attempts a fresh apply and readback for each configured layer independently. A failed layer returns to manual hold without stopping a layer that already resumed.
 - Repeated apply/probe/readback failures open a circuit breaker and enter manual hold instead of retrying forever.
+- Mihomo routing and the optional network-access adapter have independent manual/automatic modes, locks, backoff, and circuit breakers. A failure in one does not pause the other.
+- A local adapter is never invoked unless it is explicitly enabled and its status contract is readable, actionable, and requires reconciliation.
 - `rollback --live` reloads the Clash Verge-generated configuration and restores the pinned primary selection.
 
 See [SECURITY.md](SECURITY.md) before using live mode.
@@ -48,7 +55,7 @@ See [SECURITY.md](SECURITY.md) before using live mode.
 - Clash Verge Rev with Mihomo running
 - one primary and at least two fallback remote profiles cached by Clash Verge Rev
 - `curl`, `jq`, and Ruby
-- Python 3 only for the LaunchAgent manager
+- Python 3 for the LaunchAgent manager and optional adapter runner
 - Xcode Command Line Tools (`swiftc`) only for the optional menu-bar control center
 
 Homebrew can provide the non-system dependencies:
@@ -79,6 +86,7 @@ The default Unix socket is `/tmp/verge/verge-mihomo.sock`. If your installation 
    - `regions.patterns`: case-insensitive regular expressions classifying US and Singapore nodes; unmatched allowed nodes enter `other`.
    - `regions.excluded_name_pattern`: nodes that must never enter any generated fallback group.
    - `balance.deadband_gib` and `balance.emergency_reserve_gib`: churn prevention and survival-capacity controls.
+   - Leave `network_access.enabled` as `false` unless you have separately audited a local adapter. The optional adapter protocol is documented in [docs/network-access-adapter.md](docs/network-access-adapter.md).
 
 3. Confirm both profiles have already been downloaded by Clash Verge Rev. Then preview both decisions without touching Mihomo:
 
@@ -126,7 +134,7 @@ This release uses configuration schema v2 and intentionally does not guess how a
    ./bin/mihomo-wifi-control status
    ```
 
-The menu-bar app is also installed with a Spotlight launcher named **Mihomo Wi-Fi Control Center**. Quitting the menu pauses automation and disables the watcher first. Reopening the control center only restores the UI; it does not resume automation.
+The menu-bar app is also installed with a Spotlight launcher named **Mihomo Wi-Fi Control Center**. It displays **Mihomo routing** and the optional **network-access adapter** in separate sections, with a takeover guide for each. Quitting the menu pauses both layers and disables the watcher first. Reopening the control center only restores the UI; it does not resume automation.
 
 ## Manual takeover and actual runtime truth
 
@@ -137,21 +145,31 @@ The stable operator surface is `bin/mihomo-wifi-control`:
 # system proxy state, active connections, and control-center state.
 ./bin/mihomo-wifi-control status | jq .
 
-# Immediately revoke automation's permission to write and disable the watcher.
+# Global safety stop: revoke both layers' automation permission and disable the watcher.
 ./bin/mihomo-wifi-control pause
 
 # Reopen the menu UI. This deliberately does not resume automation.
 ./bin/mihomo-wifi-control open
 
-# Explicitly restore continuous write permission. A failed apply/readback
-# leaves the system in manual hold and disables the watcher again.
+# Global resume: start the watcher and attempt every configured layer
+# independently. A failed apply/readback leaves only that layer in manual hold.
 ./bin/mihomo-wifi-control resume --live
+
+# Route only: pause it before choosing a profile/node in Clash or Mihomo.
+./bin/mihomo-wifi-control pause-route
+./bin/mihomo-wifi-control resume-route --live
+
+# Optional adapter only: pause it before operating that adapter or its app.
+./bin/mihomo-wifi-control pause-network
+./bin/mihomo-wifi-control resume-network --live
 
 # Pause the watcher and hide/exit the menu-bar UI.
 ./bin/mihomo-wifi-control quit
 ```
 
-Manual hold is represented by a private `operator-mode.json` in the runtime directory. It is not implemented by merely killing one PID: a restarted watcher reads the same mode and remains read-only. The route-mutation lock also makes `pause` a synchronization point, so it does not report success while an older apply is still changing selectors.
+Authority is represented by a private `operator-mode.json` in the runtime directory. It preserves the legacy route mode while adding independent `route_mode` and `network_mode` fields. It is not implemented by merely killing one PID: a restarted watcher reads the same state and remains read-only for whichever layer is paused. The route and adapter locks make pause a synchronization point, so it does not report success while an older live action is still in flight.
+
+For everyday manual takeover, use the UI guide or this rule of thumb: **pause Mihomo routing before selecting a profile/node in your Mihomo-compatible app; pause network access before operating the configured adapter or its own application.** Layer-specific commands intentionally do not start or stop launchd. Global pause/resume is the lifecycle control.
 
 `status` deliberately separates four things that can disagree:
 
@@ -172,8 +190,14 @@ The visible Clash Verge card is not used as routing evidence. The `truth` object
 | `prepare --live` | Yes | Build, validate, and load the runtime YAML. |
 | `status` | No | Read current network class, Mihomo readiness, active branch, and selected nodes. |
 | `health` | No | Strictly verify expected branch, node membership, fresh delay, and optional HTTP 204. Returns nonzero on mismatch. |
-| `pause [--reason TEXT]` | Operator state only | Persist manual hold and wait for any in-flight automated mutation to finish. |
-| `resume --live` | Yes | Reapply the current Wi-Fi policy, verify it, then restore automatic mode; fail closed to manual. |
+| `pause [--reason TEXT]` | Operator state only | Persist manual hold for both layers, wait for in-flight actions, and (through the control CLI) stop the watcher. |
+| `resume --live` | Yes | Attempt every configured layer after live readback. A direct switcher call returns nonzero with `resume_partial` when a failed layer remains manual while another layer continues automatically. |
+| `pause-route [--reason TEXT]` | Operator state only | Pause only Wi-Fi-driven Mihomo profile/node changes; use your Mihomo-compatible app for manual route selection. |
+| `resume-route --live` | Yes | Verify one Mihomo reconciliation, then enable only the routing layer. |
+| `apply-route-once --live` | Yes | Apply the Wi-Fi route policy once while preserving the routing layer's current auto/manual mode. |
+| `pause-network [--reason TEXT]` | Operator state only | Pause only the optional local network-access adapter. |
+| `resume-network --live` | Local adapter | Verify the adapter, reconcile it if needed, then enable only the network-access layer. |
+| `apply-network-once --live` | Local adapter | Invoke the adapter once with `--live`, require a fresh consistent readback, and preserve its current auto/manual mode. |
 | `apply --live` | Yes | Reconcile once and read back the selected branch and node. |
 | `watch --live` | Yes | Watch network/runtime changes and continuously reconcile. |
 | `rollback --live` | Yes | Reload the Clash Verge-generated config and restore the pinned primary node. |
@@ -194,7 +218,7 @@ uninstall --live
 rollback --live
 ```
 
-`pause` persists manual hold, disables the service, boots it out, and reads all three states back. `resume --live` starts the watcher while it is still held, performs one verified apply, and only then restores automatic mode. `uninstall --live` moves the plist into a recoverable backup under the private runtime directory. `rollback --live` first enters manual hold and stops the watcher, then reloads the original Clash Verge configuration.
+`pause` persists manual hold, disables the service, boots it out, and reads all three states back. `resume --live` starts the watcher while it is still held, then attempts a verified apply for each configured layer independently. A partial result leaves only the failing layer manual and keeps the watcher available to the layer that resumed. `uninstall --live` moves the plist into a recoverable backup under the private runtime directory. `rollback --live` first enters manual hold and stops the watcher, then reloads the original Clash Verge configuration.
 
 ## How it works
 
@@ -247,7 +271,7 @@ __WIFI_SWITCH_B_US__ / __WIFI_SWITCH_B_SG__ / __WIFI_SWITCH_B_OTHER__
 
 ## Cold-start behavior
 
-Launch order is inherently nondeterministic: macOS may start the watcher before Clash Verge has created the Mihomo socket or loaded its first configuration. The watcher therefore does not exit after one short readiness timeout. It remains in-process, retries the socket/API with a bounded interval, waits for the network to settle, and applies a cooldown after failed reconciliation.
+Launch order is inherently nondeterministic: macOS may start the watcher before Clash Verge has created the Mihomo socket or loaded its first configuration. The watcher therefore does not exit after one short readiness timeout. It remains in-process, retries the socket/API with a bounded interval, waits for the network to settle, and applies a cooldown after failed reconciliation. If routing is manual but the optional adapter is automatic, it continues reconciling the adapter without waiting for the Mihomo socket.
 
 Cooldown is not the final safety boundary. The watcher persists its consecutive-failure count. After `watch.max_consecutive_failures` failed apply/probe/readback cycles (default: `3`), it opens a circuit breaker, writes persistent manual hold, and stops reconciling. Recovery is an explicit `resume --live`, which resets the breaker only after a successful readback.
 
@@ -285,6 +309,8 @@ The script runs as your user. Audit it before enabling it. Do not point this opt
 - `watch.failure_cooldown_seconds` controls the minimum delay before another failed identity may be retried.
 - `watch.failure_backoff_seconds` may define escalating retry delays, for example `30`, `120`, then `300` seconds.
 - `watch.max_consecutive_failures` controls when repeated failure opens the circuit breaker and enters manual hold.
+- `network_access.enabled` defaults to `false`. When set to `true`, `network_access.adapter_path` must be an absolute executable path and the adapter must implement [the documented status/apply contract](docs/network-access-adapter.md). Enabling it still requires explicit `resume-network --live` before any automatic adapter call.
+- `network_access.command_timeout_seconds` bounds each local adapter invocation (default `10`). Timeout, malformed JSON, or unreadable state fails closed. A non-actionable adapter also fails closed when it needs reconciliation; an already-consistent adapter needs no mutation.
 - `balance.metric` is currently `remaining`: total bytes minus upload and download bytes.
 - `balance.deadband_gib` keeps the current provider when its remaining quota is within the configured gap of the leader, avoiding small-change oscillation.
 - `balance.emergency_reserve_gib` removes a low-reserve provider from normal balancing while retaining it for real-probe emergency rescue until exhausted or expired.
@@ -346,7 +372,7 @@ The tests use only synthetic profiles and documentation-only IP ranges:
 ./tests/run-all.sh
 ```
 
-They cover dry-run policy and fail-closed behavior, multi-provider runtime construction, excluded-region filtering, remaining-quota balance and deadband behavior, US/Singapore/other failover, all-timeout rollback, live API readback, persistent manual takeover, failed-resume rollback, circuit-breaker behavior, LaunchAgent/control-center rendering, Swift type checking, and release-safety checks. They do not claim compatibility with every subscription schema or replace a physical Wi-Fi transition test on your Mac.
+They cover dry-run policy and fail-closed behavior, multi-provider runtime construction, excluded-region filtering, remaining-quota balance and deadband behavior, US/Singapore/other failover, all-timeout rollback, live API readback, independent layered manual takeover, adapter fail-closed behavior, per-layer circuit breakers, LaunchAgent/control-center rendering, Swift type checking, and release-safety checks. They do not claim compatibility with every subscription schema or replace a physical Wi-Fi transition test on your Mac.
 
 ## Privacy checklist before publishing a fork
 

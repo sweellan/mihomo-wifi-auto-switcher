@@ -10,6 +10,7 @@ This project intentionally keeps private VPN material out of the repository.
 - cached Clash Verge profiles
 - real Wi-Fi, profile, group, or node names
 - proxy server addresses, credentials, or API secrets
+- private network-access adapter paths, sources, logs, or screenshots
 
 The generated runtime YAML necessarily contains local proxy definitions. The
 switcher writes it under Clash Verge's application-data directory with mode
@@ -26,6 +27,14 @@ Verge. Manual hold is persisted under the private runtime directory and takes
 priority over the watcher. Restoring automatic write permission requires
 `resume --live`; a failed apply or readback returns to manual hold. Repeated
 watcher failures also open a circuit breaker and enter manual hold.
+
+The optional network-access adapter is separate from Mihomo routing. Do not
+submit an adapter that contains VPN, system-proxy, browser, corporate-network,
+or vendor-specific behavior to this repository. Keep it private, use an
+absolute path you control, and review [the adapter contract](docs/network-access-adapter.md)
+before enabling it. The controller invokes it without a shell and requires a
+fresh valid readback before it grants automatic mode, but the adapter remains
+trusted local code.
 
 The menu-bar control center runs as the current user and invokes the repository's
 local control scripts. Install it only from a checkout you trust. Its Spotlight
