@@ -3,6 +3,11 @@
     "primary_ssid": "PRIMARY_WIFI",
     "identity_script": null
   },
+  "network_access": {
+    "enabled": false,
+    "adapter_path": null,
+    "command_timeout_seconds": 10
+  },
   "profiles": {
     "primary": {
       "name": "PRIMARY_PROFILE",

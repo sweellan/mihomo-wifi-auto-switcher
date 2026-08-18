@@ -20,9 +20,17 @@ usage() {
     "  mihomo-wifi-control status [--config PATH]" \
     "  mihomo-wifi-control pause [--reason TEXT] [--config PATH]" \
     "  mihomo-wifi-control resume --live [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-control pause-route [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-control resume-route --live [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-control apply-route-once --live [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-control pause-network [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-control resume-network --live [--reason TEXT] [--config PATH]" \
+    "  mihomo-wifi-control apply-network-once --live [--reason TEXT] [--config PATH]" \
     "  mihomo-wifi-control quit [--reason TEXT] [--config PATH]" \
     "  mihomo-wifi-control open [--reason TEXT] [--config PATH]" \
     "" \
+    "pause/resume control both layers and the background watcher." \
+    "Layer-specific commands preserve the other layer and do not change launchd." \
     "open only reopens the control center; it never resumes automation."
 }
 
@@ -45,7 +53,7 @@ status_json() {
     --argjson automation "${automation}" \
     --argjson launch_agent "${launch_agent}" \
     --argjson control_center "${control_center}" \
-    '{schema:"mihomo-wifi-control-status/v1",operator:$automation.operator,watch:$automation.watch,truth:$automation.truth,network_identity:$automation.network_identity,launch_agent:$launch_agent,control_center:$control_center}'
+    '{schema:"mihomo-wifi-control-status/v2",operator:$automation.operator,authority:$automation.authority,route:$automation.route,network_access:$automation.network_access,guidance:$automation.guidance,watch:$automation.watch,truth:$automation.truth,network_identity:$automation.network_identity,launch_agent:$launch_agent,control_center:$control_center}'
 }
 
 if [[ $# -gt 0 && "${1}" != --* ]]; then
@@ -89,6 +97,28 @@ case "${COMMAND}" in
   resume)
     [[ "${LIVE}" -eq 1 ]] || { json_error "live_flag_required" "resume requires --live"; exit 1; }
     "${LAUNCH_MANAGER}" resume --live --reason "${REASON}" --config "${CONFIG_FILE}"
+    ;;
+  pause-route)
+    "${SWITCHER}" pause-route --reason "${REASON}" --config "${CONFIG_FILE}"
+    ;;
+  resume-route)
+    [[ "${LIVE}" -eq 1 ]] || { json_error "live_flag_required" "resume-route requires --live"; exit 1; }
+    "${SWITCHER}" resume-route --live --reason "${REASON}" --config "${CONFIG_FILE}"
+    ;;
+  apply-route-once)
+    [[ "${LIVE}" -eq 1 ]] || { json_error "live_flag_required" "apply-route-once requires --live"; exit 1; }
+    "${SWITCHER}" apply-route-once --live --reason "${REASON}" --config "${CONFIG_FILE}"
+    ;;
+  pause-network)
+    "${SWITCHER}" pause-network --reason "${REASON}" --config "${CONFIG_FILE}"
+    ;;
+  resume-network)
+    [[ "${LIVE}" -eq 1 ]] || { json_error "live_flag_required" "resume-network requires --live"; exit 1; }
+    "${SWITCHER}" resume-network --live --reason "${REASON}" --config "${CONFIG_FILE}"
+    ;;
+  apply-network-once)
+    [[ "${LIVE}" -eq 1 ]] || { json_error "live_flag_required" "apply-network-once requires --live"; exit 1; }
+    "${SWITCHER}" apply-network-once --live --reason "${REASON}" --config "${CONFIG_FILE}"
     ;;
   quit)
     "${CONTROL_CENTER_MANAGER}" quit --reason "${REASON}" --config "${CONFIG_FILE}"

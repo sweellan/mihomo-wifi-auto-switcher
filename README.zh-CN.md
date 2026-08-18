@@ -4,6 +4,8 @@
 
 在 macOS 切换 Wi-Fi 时，自动选择 Mihomo 的逻辑配置分支和节点。面向 Clash Verge Rev，全程使用 Mihomo 本地 Unix Socket/API，不点击 UI，也不依赖屏幕自动化。
 
+另有一个默认关闭的可选层：**本地网络接入 adapter**。它只承接你自己审计过的本机逻辑；仓库不会内置 VPN、TUN、系统代理、浏览器、公司网络或任何厂商特定规则。协议见 [adapter 说明](docs/network-access-adapter.md)。
+
 它解决的是这样一类通用需求：
 
 ```text
@@ -42,8 +44,10 @@ UI 自动点击不耐重启，也很难区分“卡片看起来切了”和“�
 - watcher 使用进程锁，避免两个循环同时改线路。
 - `pause` 会写入持久人工接管状态，优先级高于 watcher，并可跨登录/重启保持。
 - 线路写入另有互斥锁；`pause` 返回时，不会遗留仍在执行或刚要开始的自动写入。
-- `resume --live` 必须完成一次新的 apply 与读回；失败会退回 manual hold。
+- `resume --live` 会分别为每个已配置层完成新的 apply 与读回；失败的层退回 manual hold，但不会停掉已经恢复的另一层。
 - 连续 probe/apply/readback 失败会打开熔断并进入 manual，而不是无限重试。
+- Mihomo 路由与可选网络接入 adapter 各有独立的 auto/manual、锁、退避和熔断；一层失败不会停掉另一层。
+- adapter 只有在显式启用、状态可读、允许动作且确实不一致时才会被调用；不满足时 fail closed。
 - `rollback --live` 可以重新加载 Clash Verge 原始生成配置并恢复固定节点。
 
 使用 live 模式前请先读 [SECURITY.md](SECURITY.md)。
@@ -54,7 +58,7 @@ UI 自动点击不耐重启，也很难区分“卡片看起来切了”和“�
 - Clash Verge Rev，且使用 Mihomo 内核
 - Clash Verge 已缓存一个主 profile 和至少两个备用 remote profile
 - `curl`、`jq`、Ruby
-- LaunchAgent 管理器额外需要 Python 3
+- LaunchAgent 管理器和可选 adapter runner 额外需要 Python 3
 - 可选菜单栏控制中心需要 Xcode Command Line Tools（`swiftc`）
 
 可通过 Homebrew 安装：
@@ -85,6 +89,7 @@ chmod 600 config/config.json
 - `regions.patterns`：识别美国、新加坡节点的正则；未匹配但允许的节点进入 `other`。
 - `regions.excluded_name_pattern`：无论健康与否都不能进入候选集的节点名称正则。
 - `balance.deadband_gib` 和 `balance.emergency_reserve_gib`：分别控制防抖区和独立保命额度。
+- `network_access.enabled`：默认保持 `false`；只有你已有单独审计过的本地 adapter 时才启用，具体协议见 [docs/network-access-adapter.md](docs/network-access-adapter.md)。
 
 先用模拟 SSID 验证策略，不碰 Mihomo：
 
@@ -132,7 +137,7 @@ plutil -lint /tmp/mihomo-wifi-control-center.plist
 ./bin/mihomo-wifi-control status | jq .
 ```
 
-安装后，Spotlight 中会出现 **Mihomo Wi-Fi Control Center**。菜单里的“退出”会先进入人工接管并停掉 watcher，再隐藏控制中心；重新打开只恢复 UI，不会顺便恢复自动切换。
+安装后，Spotlight 中会出现 **Mihomo Wi-Fi Control Center**。菜单把 **Mihomo 路由** 与可选的 **网络接入 adapter** 分成两个清晰的控制区，并在各自处展示人工接管指引。菜单里的“退出”会先暂停两层并停掉 watcher；重新打开只恢复 UI，不会顺便恢复自动切换。
 
 ## 人工接管与实际运行真值
 
@@ -143,20 +148,30 @@ plutil -lint /tmp/mihomo-wifi-control-center.plist
 # 活动连接与控制中心状态。
 ./bin/mihomo-wifi-control status | jq .
 
-# 立即撤销自动化写权限，并 disable/bootout watcher。
+# 全局安全暂停：两层都进入人工接管，并 disable/bootout watcher。
 ./bin/mihomo-wifi-control pause
 
 # 只重新打开菜单栏；不会恢复自动化。
 ./bin/mihomo-wifi-control open
 
-# 显式恢复持续写权限；如果 apply/readback 失败，会保留 manual 并再次停 watcher。
+# 全局恢复：启动 watcher，并分别尝试恢复所有已配置层；失败时只让该层保持 manual。
 ./bin/mihomo-wifi-control resume --live
+
+# 只暂停 Mihomo 路由；随后在 Clash/Mihomo 里手动选 profile/node。
+./bin/mihomo-wifi-control pause-route
+./bin/mihomo-wifi-control resume-route --live
+
+# 只暂停可选 adapter；随后在 adapter 或它自己的应用里手动操作。
+./bin/mihomo-wifi-control pause-network
+./bin/mihomo-wifi-control resume-network --live
 
 # 先暂停 watcher，再退出并隐藏菜单栏控制中心。
 ./bin/mihomo-wifi-control quit
 ```
 
-人工接管不是简单 kill 一个 PID，而是写入 runtime 下的私有 `operator-mode.json`。即使 watcher 被 launchd 重新拉起，也会读到 manual 并保持只读。线路写入还有独立互斥锁，因此 `pause` 不会在旧 apply 仍改 selector 时提前宣告成功。
+人工接管不是简单 kill 一个 PID，而是写入 runtime 下的私有 `operator-mode.json`。它兼容旧的路由状态，并新增彼此独立的 `route_mode` 和 `network_mode`。即使 watcher 被 launchd 重新拉起，也会尊重每一层的 manual。路由和 adapter 各有互斥锁，因此 `pause` 不会在旧的在线动作仍在执行时提前宣告成功。
+
+日常记法很简单：**想在 Clash/Mihomo 手动调 profile/node，先暂停“Mihomo 路由”；想手动调 VPN、系统设置或其他接入方式，先暂停“网络接入 adapter”，然后去它自己的工具里调。** 分层命令不会启停 launchd；全局 `pause/resume` 才负责 watcher 生命周期。
 
 `status` 会刻意分开呈现四类可能互相不一致的状态：
 
@@ -177,8 +192,14 @@ Clash Verge 卡片不是线路真值。`truth` 对象来自 Mihomo Unix Socket/A
 | `prepare --live` | 是 | 构建、校验并加载运行时 YAML。 |
 | `status` | 否 | 读当前网络分类、Mihomo 状态、branch 与 node。 |
 | `health` | 否 | 严格验证预期 branch、node、delay 和可选 HTTP 204；不一致时返回非零。 |
-| `pause [--reason TEXT]` | 只改控制状态 | 持久进入人工接管，并等待正在执行的自动写入结束。 |
-| `resume --live` | 是 | 按当前 Wi-Fi 重新应用并读回成功后才恢复 auto；失败退回 manual。 |
+| `pause [--reason TEXT]` | 只改控制状态 | 全局暂停两层，等待正在执行的在线动作结束；通过 control CLI 时也会停 watcher。 |
+| `resume --live` | 是 | 分别恢复已配置层；若有一层失败，直接调用 switcher 会以非零状态返回 `resume_partial`，失败层退回 manual，另一层可继续 auto。 |
+| `pause-route [--reason TEXT]` | 只改控制状态 | 只暂停 Wi-Fi 驱动的 Mihomo profile/node 变更；随后在 Mihomo 兼容客户端里手动选线路。 |
+| `resume-route --live` | 是 | 完成一次 Mihomo 在线读回后，只恢复路由层 auto。 |
+| `apply-route-once --live` | 是 | 单次应用 Wi-Fi 路由策略，保持路由层当前的 auto/manual 不变。 |
+| `pause-network [--reason TEXT]` | 只改控制状态 | 只暂停可选本地网络接入 adapter。 |
+| `resume-network --live` | 本地 adapter | 验证 adapter、必要时在线 apply 并读回后，只恢复网络接入层 auto。 |
+| `apply-network-once --live` | 本地 adapter | 单次调用 adapter `--live` 并要求新鲜一致读回，保持其当前 auto/manual 不变。 |
 | `apply --live` | 是 | 执行一次 reconcile，并读回 branch 与 node。 |
 | `watch --live` | 是 | 长驻监测网络与运行时漂移。 |
 | `rollback --live` | 是 | 恢复 Clash Verge 原始配置和固定节点。 |
@@ -199,7 +220,7 @@ uninstall --live
 rollback --live
 ```
 
-`pause` 会持久进入 manual、disable/bootout 服务并读回三层状态。`resume --live` 先让 watcher 在 manual 下启动，再完成一次可验证 apply，成功后才恢复 auto。`uninstall --live` 不直接丢弃 plist，而是移动到私有 runtime 下的可恢复备份。`rollback --live` 会先进入 manual 并停 watcher，再恢复 Clash Verge 原始配置。
+`pause` 会持久进入 manual、disable/bootout 服务并读回三层状态。`resume --live` 先让 watcher 在 manual 下启动，再分别完成各层可验证 apply；部分失败时，只让失败层保持 manual，已恢复的层仍可由 watcher 维护。`uninstall --live` 不直接丢弃 plist，而是移动到私有 runtime 下的可恢复备份。`rollback --live` 会先进入 manual 并停 watcher，再恢复 Clash Verge 原始配置。
 
 ## 冷启动与自动恢复
 
@@ -217,6 +238,8 @@ macOS 不保证登录项的启动顺序。watcher 可能先启动，而 Mihomo �
 - profile cache 更新后重新构建运行时配置。
 - 额度元数据变化后重新评估订阅顺序。
 - 周期健康探测失败后重新选择可达线路。
+
+如果路由层处于 manual、但 adapter 层处于 auto，watcher 仍会继续维护 adapter，不会因为 Mihomo Socket 尚未就绪而一起停住。
 
 这也解释了为什么“进程启动了”不等于“业务成功”。最终应以 `health` 对 branch、node 和探测结果的读回为准。
 
@@ -243,6 +266,8 @@ macOS 不保证登录项的启动顺序。watcher 可能先启动，而 Mihomo �
 - `watch.failure_cooldown_seconds` 控制一次失败后最早何时允许重试。
 - `watch.failure_backoff_seconds` 可以配置递增退避，例如 30、120、300 秒。
 - `watch.max_consecutive_failures` 控制连续失败多少次后进入持久 manual hold。
+- `network_access.enabled` 默认是 `false`。启用时，`network_access.adapter_path` 必须是绝对可执行路径，并遵守 [adapter 状态/apply 协议](docs/network-access-adapter.md)；仍需显式执行 `resume-network --live` 才会允许自动调用。
+- `network_access.command_timeout_seconds` 限制每次本地 adapter 调用时间（默认 10 秒）。超时、JSON 不合法或状态不可读都会 fail closed；若 adapter 需要调整但不允许动作也会 fail closed，已经一致时则无需修改。
 - `balance.metric` 当前固定为 `remaining`，即总额度减上传和下载用量。
 - `balance.deadband_gib` 是防抖区：当前订阅与剩余最多的订阅相差不超过该值时保持当前订阅。
 - `balance.emergency_reserve_gib` 是独立保命额度：低于该值就退出正常均衡，但在未耗尽、未过期且真实节点探测成功时仍可应急救援。
@@ -296,7 +321,7 @@ watcher 会检查 profile cache 的修改时间，发现源文件更新后重建
 ./tests/run-all.sh
 ```
 
-测试只使用合成 profile 和文档专用 IP 段，覆盖：dry-run/fail-closed、多订阅 runtime builder、排除地区、剩余额度均衡与防抖、美国/新加坡/其他地区容灾、全 timeout 回滚、API 读回、持久人工接管、恢复失败回退、连续失败熔断、LaunchAgent/控制中心渲染、Swift typecheck 和 release-safety。它不宣称覆盖所有订阅格式，也不能替代你在本机进行一次真实的 Wi-Fi 去程/回程切换验收。
+测试只使用合成 profile 和文档专用 IP 段，覆盖：dry-run/fail-closed、多订阅 runtime builder、排除地区、剩余额度均衡与防抖、美国/新加坡/其他地区容灾、全 timeout 回滚、API 读回、双层独立人工接管、adapter fail-closed、分层熔断、LaunchAgent/控制中心渲染、Swift typecheck 和 release-safety。它不宣称覆盖所有订阅格式，也不能替代你在本机进行一次真实的 Wi-Fi 去程/回程切换验收。
 
 ## 发布前隐私检查
 

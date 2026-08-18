@@ -15,3 +15,9 @@ Before opening a pull request:
    behavior.
 6. Preserve `open != resume`: reopening a UI must never silently restore
    continuous route-mutation permission.
+7. Keep network-access adapters generic and opt-in. Never add VPN, TUN, system
+   proxy, browser, corporate-network, or vendor-specific policy to the public
+   repository; test the documented adapter contract with synthetic fixtures.
+8. Preserve independence: route failures/circuit breakers must not change the
+   adapter layer, and adapter failures/circuit breakers must not change Mihomo
+   routing.

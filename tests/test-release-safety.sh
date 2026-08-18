@@ -6,12 +6,12 @@ TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${TEST_DIR}/.." && pwd)"
 
 private_path_pattern="/""Users/"
-if rg -n --hidden --glob '!.git/**' "${private_path_pattern}" "${REPO_DIR}" >/dev/null; then
+if rg -n --hidden --glob '!.git' --glob '!.git/**' "${private_path_pattern}" "${REPO_DIR}" >/dev/null; then
   printf '%s\n' "absolute user path found" >&2
   exit 1
 fi
 
-if rg -n --hidden --glob '!.git/**' '(token|secret|password)=[A-Za-z0-9._~-]{8,}' "${REPO_DIR}" >/dev/null; then
+if rg -n --hidden --glob '!.git' --glob '!.git/**' '(token|secret|password)=[A-Za-z0-9._~-]{8,}' "${REPO_DIR}" >/dev/null; then
   printf '%s\n' "credential-shaped value found" >&2
   exit 1
 fi
@@ -25,7 +25,7 @@ for placeholder in PRIMARY_WIFI PRIMARY_PROFILE PRIMARY_NODE FALLBACK_PROFILE_A 
 done
 
 private_identifier_pattern='Mei''tuan|san''kuai|g''kd|双十''一|US-硅''谷|yang''chao'
-if rg -n --hidden --glob '!.git/**' "${private_identifier_pattern}" "${REPO_DIR}" >/dev/null; then
+if rg -n --hidden --glob '!.git' --glob '!.git/**' "${private_identifier_pattern}" "${REPO_DIR}" >/dev/null; then
   printf '%s\n' "private pilot identifier found" >&2
   exit 1
 fi
