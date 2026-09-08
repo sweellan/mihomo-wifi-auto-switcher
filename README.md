@@ -121,12 +121,16 @@ This release uses configuration schema v2 and intentionally does not guess how a
 
    ```bash
    ./bin/manage-control-center render > /tmp/mihomo-wifi-control-center.plist
+   ./bin/manage-control-center render-watchdog > /tmp/mihomo-wifi-control-center-watchdog.plist
    plutil -lint /tmp/mihomo-wifi-control-center.plist
+   plutil -lint /tmp/mihomo-wifi-control-center-watchdog.plist
    ./bin/manage-control-center install --live
    ./bin/mihomo-wifi-control status
    ```
 
-The menu-bar app is also installed with a Spotlight launcher named **Mihomo Wi-Fi Control Center**. Quitting the menu pauses automation and disables the watcher first. Reopening the control center only restores the UI; it does not resume automation.
+The menu-bar app is also installed with a Spotlight launcher named **Mihomo Wi-Fi Control Center**. Installation adds a separate UI-only watchdog: every 60 seconds it checks the control center's render receipt, restarts only that menu-bar process after 180 seconds of staleness, and enforces a 300-second restart cooldown. It never changes Mihomo, Wi-Fi policy, profiles, nodes, or operator mode. A user-hidden or disabled control center is an intentional stop boundary and is never reopened by the watchdog.
+
+Quitting the menu pauses automation and disables both the route watcher and the UI watchdog before hiding the control center. Reopening the control center only restores the UI and its self-heal monitor; it does not resume route automation. The `control_center.self_heal` object in `mihomo-wifi-control status` shows whether the UI watchdog is installed/loaded and its last recovery receipt.
 
 ## Manual takeover and actual runtime truth
 
@@ -346,7 +350,7 @@ The tests use only synthetic profiles and documentation-only IP ranges:
 ./tests/run-all.sh
 ```
 
-They cover dry-run policy and fail-closed behavior, multi-provider runtime construction, excluded-region filtering, remaining-quota balance and deadband behavior, US/Singapore/other failover, all-timeout rollback, live API readback, persistent manual takeover, failed-resume rollback, circuit-breaker behavior, LaunchAgent/control-center rendering, Swift type checking, and release-safety checks. They do not claim compatibility with every subscription schema or replace a physical Wi-Fi transition test on your Mac.
+They cover dry-run policy and fail-closed behavior, multi-provider runtime construction, excluded-region filtering, remaining-quota balance and deadband behavior, US/Singapore/other failover, all-timeout rollback, live API readback, persistent manual takeover, failed-resume rollback, circuit-breaker behavior, LaunchAgent/control-center rendering, UI-watchdog cooldown and intentional-stop boundaries, Swift type checking, and release-safety checks. They do not claim compatibility with every subscription schema or replace a physical Wi-Fi transition test on your Mac.
 
 ## Privacy checklist before publishing a fork
 

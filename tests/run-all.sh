@@ -17,6 +17,7 @@ for test_file in \
   "${TEST_DIR}/test-circuit-breaker.sh" \
   "${TEST_DIR}/test-launch-agent-render.sh" \
   "${TEST_DIR}/test-control-center-render.sh" \
+  "${TEST_DIR}/test-control-center-watchdog.sh" \
   "${TEST_DIR}/test-release-safety.sh"
 do
   "${test_file}"

@@ -5,12 +5,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let controlBin = ProcessInfo.processInfo.environment["MIHOMO_WIFI_CONTROL_BIN"] ?? ""
     private let configPath = ProcessInfo.processInfo.environment["MIHOMO_WIFI_SWITCHER_CONFIG"] ?? ""
+    private let renderReceipt = ProcessInfo.processInfo.environment["MIHOMO_WIFI_RENDER_RECEIPT"] ?? ""
     private var lastStatusText = ""
     private var timer: Timer?
     private var busy = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem.button?.title = "VPN …"
+        writeRenderReceipt(state: "loading")
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.refresh()
@@ -153,6 +155,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(quitItem)
         menu.addItem(disabledItem("Reopen from Spotlight: Mihomo Wi-Fi Control Center"))
         statusItem.menu = menu
+        writeRenderReceipt(
+            state: "rendered",
+            details: [
+                "operator_mode": mode,
+                "actual_branch": string(truth, "actual_branch") ?? NSNull(),
+                "actual_node": string(truth, "actual_node") ?? NSNull()
+            ]
+        )
     }
 
     private func disabledItem(_ title: String) -> NSMenuItem {
@@ -169,6 +179,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshItem.target = self
         menu.addItem(refreshItem)
         statusItem.menu = menu
+        writeRenderReceipt(
+            state: "error_rendered",
+            details: ["message": message.isEmpty ? "Actual status unavailable" : message]
+        )
+    }
+
+    private func writeRenderReceipt(state: String, details: [String: Any] = [:]) {
+        guard !renderReceipt.isEmpty else { return }
+        var payload = details
+        payload["schema"] = "mihomo-wifi-control-center-render/v1"
+        payload["rendered_at"] = ISO8601DateFormatter().string(from: Date())
+        payload["state"] = state
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) else {
+            return
+        }
+        let url = URL(fileURLWithPath: renderReceipt)
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: renderReceipt
+            )
+        } catch {
+            // The menu must remain usable even when optional local observability
+            // cannot be persisted.
+        }
     }
 
     private func perform(_ command: String, live: Bool = false, terminateAfterSuccess: Bool = false) {

@@ -127,12 +127,16 @@ plutil -lint /tmp/mihomo-wifi-auto-switcher.plist
 
 ```bash
 ./bin/manage-control-center render > /tmp/mihomo-wifi-control-center.plist
+./bin/manage-control-center render-watchdog > /tmp/mihomo-wifi-control-center-watchdog.plist
 plutil -lint /tmp/mihomo-wifi-control-center.plist
+plutil -lint /tmp/mihomo-wifi-control-center-watchdog.plist
 ./bin/manage-control-center install --live
 ./bin/mihomo-wifi-control status | jq .
 ```
 
-安装后，Spotlight 中会出现 **Mihomo Wi-Fi Control Center**。菜单里的“退出”会先进入人工接管并停掉 watcher，再隐藏控制中心；重新打开只恢复 UI，不会顺便恢复自动切换。
+安装后，Spotlight 中会出现 **Mihomo Wi-Fi Control Center**。安装过程还会增加一个只管 UI 的 watchdog：每 60 秒检查控制中心的 render receipt，连续 180 秒没有刷新时只重启菜单栏进程，并设置 300 秒重启冷却。它不会修改 Mihomo、Wi-Fi 策略、profile、节点或人工/自动控制权；用户主动隐藏或 disable 控制中心时，也绝不会把它重新拉起。
+
+菜单里的“退出”会先进入人工接管，再停掉线路 watcher 和 UI watchdog，最后隐藏控制中心；重新打开只恢复 UI 与它的自愈监测，不会顺便恢复线路自动切换。`mihomo-wifi-control status` 的 `control_center.self_heal` 会显示 UI watchdog 是否已安装、是否加载以及最近一次恢复记录。
 
 ## 人工接管与实际运行真值
 
@@ -296,7 +300,7 @@ watcher 会检查 profile cache 的修改时间，发现源文件更新后重建
 ./tests/run-all.sh
 ```
 
-测试只使用合成 profile 和文档专用 IP 段，覆盖：dry-run/fail-closed、多订阅 runtime builder、排除地区、剩余额度均衡与防抖、美国/新加坡/其他地区容灾、全 timeout 回滚、API 读回、持久人工接管、恢复失败回退、连续失败熔断、LaunchAgent/控制中心渲染、Swift typecheck 和 release-safety。它不宣称覆盖所有订阅格式，也不能替代你在本机进行一次真实的 Wi-Fi 去程/回程切换验收。
+测试只使用合成 profile 和文档专用 IP 段，覆盖：dry-run/fail-closed、多订阅 runtime builder、排除地区、剩余额度均衡与防抖、美国/新加坡/其他地区容灾、全 timeout 回滚、API 读回、持久人工接管、恢复失败回退、连续失败熔断、LaunchAgent/控制中心渲染、UI watchdog 的冷却与主动停止边界、Swift typecheck 和 release-safety。它不宣称覆盖所有订阅格式，也不能替代你在本机进行一次真实的 Wi-Fi 去程/回程切换验收。
 
 ## 发布前隐私检查
 
