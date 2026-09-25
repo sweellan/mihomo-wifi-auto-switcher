@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+LABEL="${MIHOMO_WIFI_CONTROL_CENTER_LABEL:-io.github.mihomo-wifi-auto-switcher.control-center}"
+DOMAIN="${MIHOMO_WIFI_LAUNCHD_DOMAIN:-gui/$(id -u)}"
+SERVICE="${DOMAIN}/${LABEL}"
+LAUNCHCTL_BIN="${MIHOMO_WIFI_LAUNCHCTL_BIN:-/bin/launchctl}"
+CONTROL_ROOT="${MIHOMO_WIFI_CONTROL_CENTER_ROOT:?MIHOMO_WIFI_CONTROL_CENTER_ROOT is required}"
+UI_MODE_FILE="${MIHOMO_WIFI_UI_MODE_FILE:-${CONTROL_ROOT}/operator-ui-mode.json}"
+RENDER_RECEIPT="${MIHOMO_WIFI_RENDER_RECEIPT:-${CONTROL_ROOT}/last-render.json}"
+WATCHDOG_STATE="${MIHOMO_WIFI_WATCHDOG_STATE:-${CONTROL_ROOT}/watchdog-state.json}"
+LOCK_DIR="${MIHOMO_WIFI_WATCHDOG_LOCK:-${CONTROL_ROOT}/watchdog.lock}"
+STALE_AFTER_SECONDS="${MIHOMO_WIFI_WATCHDOG_STALE_AFTER_SECONDS:-180}"
+COOLDOWN_SECONDS="${MIHOMO_WIFI_WATCHDOG_RESTART_COOLDOWN_SECONDS:-300}"
+READBACK_WAIT_SECONDS="${MIHOMO_WIFI_WATCHDOG_READBACK_WAIT_SECONDS:-12}"
+NOW_EPOCH="${MIHOMO_WIFI_WATCHDOG_NOW_EPOCH:-$(date +%s)}"
+
+is_nonnegative_integer() {
+  [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+for value in "${STALE_AFTER_SECONDS}" "${COOLDOWN_SECONDS}" "${READBACK_WAIT_SECONDS}" "${NOW_EPOCH}"; do
+  is_nonnegative_integer "${value}" || {
+    printf '%s\n' "error=invalid_numeric_configuration value=${value}" >&2
+    exit 2
+  }
+done
+
+mkdir -p "${CONTROL_ROOT}"
+chmod 700 "${CONTROL_ROOT}" 2>/dev/null || true
+
+if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
+  exit 0
+fi
+trap 'rmdir "${LOCK_DIR}" 2>/dev/null || true' EXIT
+
+ui_mode() {
+  if [[ -f "${UI_MODE_FILE}" ]]; then
+    jq -er '.mode | select(. == "visible" or . == "hidden")' "${UI_MODE_FILE}" 2>/dev/null || printf 'visible\n'
+  else
+    printf 'visible\n'
+  fi
+}
+
+service_disabled() {
+  "${LAUNCHCTL_BIN}" print-disabled "${DOMAIN}" 2>/dev/null |
+    awk -v label="\"${LABEL}\"" 'index($0,label) && /=> disabled/ {found=1} END {exit(found?0:1)}'
+}
+
+service_snapshot() {
+  "${LAUNCHCTL_BIN}" print "${SERVICE}" 2>/dev/null
+}
+
+file_mtime() {
+  local path="$1"
+  if [[ ! -e "${path}" ]]; then
+    printf '0\n'
+  elif stat -f '%m' "${path}" >/dev/null 2>&1; then
+    stat -f '%m' "${path}"
+  else
+    stat -c '%Y' "${path}"
+  fi
+}
+
+last_restart_epoch() {
+  if [[ -f "${WATCHDOG_STATE}" ]]; then
+    jq -er '.last_restart_epoch // 0' "${WATCHDOG_STATE}" 2>/dev/null || printf '0\n'
+  else
+    printf '0\n'
+  fi
+}
+
+write_state() {
+  local status="$1"
+  local reason="$2"
+  local render_age="$3"
+  local previous_pid="$4"
+  local current_pid="$5"
+  local restart_epoch="$6"
+  local temporary="${WATCHDOG_STATE}.tmp.${BASHPID:-$$}"
+
+  umask 077
+  jq -cn \
+    --arg timestamp "$(date '+%Y-%m-%dT%H:%M:%S%z')" \
+    --arg status "${status}" \
+    --arg reason "${reason}" \
+    --argjson render_age_seconds "${render_age}" \
+    --arg previous_pid "${previous_pid}" \
+    --arg current_pid "${current_pid}" \
+    --argjson stale_after_seconds "${STALE_AFTER_SECONDS}" \
+    --argjson restart_cooldown_seconds "${COOLDOWN_SECONDS}" \
+    --argjson last_restart_epoch "${restart_epoch}" \
+    '{
+      schema:"mihomo-wifi-control-center-watchdog/v1",
+      timestamp:$timestamp,
+      status:$status,
+      reason:$reason,
+      render_age_seconds:$render_age_seconds,
+      stale_after_seconds:$stale_after_seconds,
+      restart_cooldown_seconds:$restart_cooldown_seconds,
+      previous_pid:(if $previous_pid=="" then null else ($previous_pid|tonumber) end),
+      current_pid:(if $current_pid=="" then null else ($current_pid|tonumber) end),
+      last_restart_epoch:$last_restart_epoch
+    }' >"${temporary}"
+  mv "${temporary}" "${WATCHDOG_STATE}"
+  chmod 600 "${WATCHDOG_STATE}"
+}
+
+[[ "$(ui_mode)" == "visible" ]] || exit 0
+service_disabled && exit 0
+
+snapshot="$(service_snapshot || true)"
+[[ -n "${snapshot}" ]] || exit 0
+
+state="$(awk -F ' = ' '/^[[:space:]]*state = / {print $2; exit}' <<<"${snapshot}")"
+pid="$(awk -F ' = ' '/^[[:space:]]*pid = / {print $2; exit}' <<<"${snapshot}")"
+running=false
+if [[ "${state}" == "running" && "${pid}" =~ ^[0-9]+$ ]]; then
+  running=true
+fi
+
+render_mtime="$(file_mtime "${RENDER_RECEIPT}")"
+if (( render_mtime > NOW_EPOCH )); then
+  render_age=0
+else
+  render_age=$((NOW_EPOCH - render_mtime))
+fi
+
+reason=""
+if [[ "${running}" != "true" ]]; then
+  reason="process_not_running"
+elif (( render_mtime == 0 || render_age > STALE_AFTER_SECONDS )); then
+  reason="render_stale"
+else
+  exit 0
+fi
+
+previous_restart="$(last_restart_epoch)"
+if (( previous_restart > 0 && NOW_EPOCH - previous_restart < COOLDOWN_SECONDS )); then
+  exit 0
+fi
+
+# Record before mutation so an interrupted attempt still participates in the
+# cooldown instead of creating a restart storm.
+write_state "restart_requested" "${reason}" "${render_age}" "${pid}" "" "${NOW_EPOCH}"
+
+if ! "${LAUNCHCTL_BIN}" kickstart -k "${SERVICE}"; then
+  write_state "restart_failed" "${reason}" "${render_age}" "${pid}" "" "${NOW_EPOCH}"
+  printf '%s\n' "control_center_watchdog=restart_failed reason=${reason}" >&2
+  exit 1
+fi
+
+attempt=0
+current_pid=""
+while (( attempt < READBACK_WAIT_SECONDS )); do
+  sleep 1
+  attempt=$((attempt + 1))
+  current_snapshot="$(service_snapshot || true)"
+  current_pid="$(awk -F ' = ' '/^[[:space:]]*pid = / {print $2; exit}' <<<"${current_snapshot}")"
+  current_mtime="$(file_mtime "${RENDER_RECEIPT}")"
+  if [[ "${current_pid}" =~ ^[0-9]+$ && "${current_pid}" != "${pid}" && "${current_mtime}" -gt "${render_mtime}" ]]; then
+    write_state "restarted" "${reason}" "${render_age}" "${pid}" "${current_pid}" "${NOW_EPOCH}"
+    printf '%s\n' "control_center_watchdog=restarted reason=${reason} previous_pid=${pid:-none} current_pid=${current_pid}"
+    exit 0
+  fi
+done
+
+write_state "restart_unconfirmed" "${reason}" "${render_age}" "${pid}" "${current_pid}" "${NOW_EPOCH}"
+printf '%s\n' "control_center_watchdog=restart_unconfirmed reason=${reason}" >&2
+exit 1

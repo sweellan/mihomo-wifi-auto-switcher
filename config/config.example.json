@@ -9,27 +9,87 @@
       "selector_group": "PRIMARY_SELECTOR_GROUP",
       "pinned_node": "PRIMARY_NODE"
     },
-    "fallback": {
-      "name": "FALLBACK_PROFILE",
-      "candidate_name_pattern": "(US|United[ _-]?States)"
-    }
+    "fallbacks": [
+      {
+        "id": "provider_a",
+        "name": "FALLBACK_PROFILE_A",
+        "node_prefix": "WIFI-A::",
+        "quota_cycle": {
+          "next_reset_at": "2029-04-20T00:00:00Z",
+          "period_months": 1,
+          "timezone": "UTC",
+          "source": "operator_anchor"
+        },
+        "groups": {
+          "us": "__WIFI_SWITCH_A_US__",
+          "sg": "__WIFI_SWITCH_A_SG__",
+          "other": "__WIFI_SWITCH_A_OTHER__"
+        }
+      },
+      {
+        "id": "provider_b",
+        "name": "FALLBACK_PROFILE_B",
+        "node_prefix": "WIFI-B::",
+        "quota_cycle": {
+          "next_reset_at": "2029-04-15T00:00:00Z",
+          "period_months": 1,
+          "timezone": "UTC",
+          "source": "operator_anchor"
+        },
+        "groups": {
+          "us": "__WIFI_SWITCH_B_US__",
+          "sg": "__WIFI_SWITCH_B_SG__",
+          "other": "__WIFI_SWITCH_B_OTHER__"
+        }
+      }
+    ]
   },
   "groups": {
     "active": "__WIFI_SWITCH_ACTIVE__",
-    "primary": "__WIFI_SWITCH_PRIMARY__",
-    "fallback": "__WIFI_SWITCH_FALLBACK__",
-    "fallback_node_prefix": "WIFI-SWITCH::"
+    "primary": "__WIFI_SWITCH_PRIMARY__"
+  },
+  "balance": {
+    "metric": "remaining",
+    "deadband_gib": 10,
+    "emergency_reserve_gib": 15,
+    "quota_stale_after_seconds": 9000,
+    "reset_aware": {
+      "enabled": true,
+      "deadband_reference_days": 7,
+      "minimum_days_until_reset": 0.25,
+      "usage_drop_detection_gib": 5,
+      "post_reset_low_watermark_gib": 15
+    }
+  },
+  "regions": {
+    "order": ["us", "sg", "other"],
+    "patterns": {
+      "us": "(US|United[ _-]?States)",
+      "sg": "(SG|Singapore)"
+    },
+    "excluded_name_pattern": "(Hong[ _-]?Kong|(^|[-_ ])HK([-_ 0-9]|$))",
+    "non_node_name_pattern": "(quota|traffic|expire|official[ _-]?site|website|support|subscription)"
+  },
+  "node_stickiness": {
+    "max_extra_delay_ms": 80,
+    "max_delay_ratio": 1.3
   },
   "probe": {
     "url": "https://www.gstatic.com/generate_204",
     "timeout_ms": 8000,
+    "final_attempts": 3,
+    "final_retry_seconds": 0.5,
+    "http_timeout_seconds": 12,
     "proxy_host": "127.0.0.1",
     "require_http_204": true
   },
   "watch": {
     "poll_seconds": 5,
     "settle_seconds": 4,
+    "source_check_seconds": 60,
+    "health_check_seconds": 300,
     "failure_cooldown_seconds": 30,
+    "failure_backoff_seconds": [30, 120, 300],
     "max_consecutive_failures": 3,
     "ready_retry_seconds": 2,
     "ready_timeout_seconds": 90

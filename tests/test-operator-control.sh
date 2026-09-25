@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+export MIHOMO_WIFI_SWITCHER_NOW_EPOCH=1786507200
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${TEST_DIR}/.." && pwd)"
@@ -50,7 +51,7 @@ status="$(${REPO_DIR}/bin/mihomo-wifi-switcher status --ssid PRIMARY_WIFI --conf
 jq -e '.operator.mode == "manual" and .truth.source == "mihomo_unix_socket_api" and .truth.actual_branch == "__WIFI_SWITCH_PRIMARY__" and .truth.actual_node == "PRIMARY_NODE" and .truth.confidence == "high" and .truth.active_connections.readable == true and .truth.active_connections.through_selected_node == 1' <<<"${status}" >/dev/null
 
 resumed="$(${REPO_DIR}/bin/mihomo-wifi-switcher resume --live --reason test-operator --ssid PUBLIC_WIFI --config "${TEMP_DIR}/config.json")"
-jq -e '.status == "resumed" and .readback == "passed" and .operator.mode == "auto" and .apply.selected_branch == "__WIFI_SWITCH_FALLBACK__"' <<<"${resumed}" >/dev/null
+jq -e '.status == "resumed" and .readback == "passed" and .operator.mode == "auto" and .apply.selected_branch == "__WIFI_SWITCH_B_US__" and .apply.provider_id == "provider_b"' <<<"${resumed}" >/dev/null
 
 "${REPO_DIR}/bin/mihomo-wifi-switcher" pause --reason test-failed-resume --config "${TEMP_DIR}/config.json" >/dev/null
 kill "${SERVER_PID}"

@@ -12,9 +12,9 @@ designated Wi-Fi
   -> one pinned node
 
 any other readable Wi-Fi
-  -> fallback subscription profile
-  -> candidate nodes matching your regex
-  -> fastest reachable candidate
+  -> balance two fallback subscriptions by fresh remaining quota
+  -> try regions in order: US, Singapore, then other allowed regions
+  -> fastest reachable node within each provider/region branch
 ```
 
 The repository contains no real Wi-Fi names, subscription data, nodes, endpoints, credentials, or machine-specific paths. All examples and fixtures are synthetic.
@@ -23,7 +23,7 @@ The repository contains no real Wi-Fi names, subscription data, nodes, endpoints
 
 Clash Verge Rev can manage multiple profiles, but a recurring network policy often needs more than “pick a proxy automatically.” You may want a specific profile and a specific node on one network, while preferring a different profile and any healthy node from a region on every other network.
 
-Doing that by clicking profile cards has three problems: it is not restart-safe, it is hard to verify, and it confuses visible UI state with actual routing state. This project builds a small runtime configuration that combines the two logical branches, then switches the active branch through Mihomo's API. The visible profile card in Clash Verge may therefore remain unchanged. The source of truth is the active Mihomo branch, selected node, fresh delay probe, and optional HTTP 204 probe.
+Doing that by clicking profile cards has three problems: it is not restart-safe, it is hard to verify, and it confuses visible UI state with actual routing state. This project builds a small runtime configuration that combines the primary branch with multiple provider/region fallback branches, then switches the active branch through Mihomo's API. The visible profile card in Clash Verge may therefore remain unchanged. The source of truth is the active Mihomo branch, selected node, fresh delay probe, and optional HTTP 204 probe.
 
 ## Safety model
 
@@ -46,7 +46,7 @@ See [SECURITY.md](SECURITY.md) before using live mode.
 
 - macOS
 - Clash Verge Rev with Mihomo running
-- two cached remote profiles in Clash Verge Rev
+- one primary and at least two fallback remote profiles cached by Clash Verge Rev
 - `curl`, `jq`, and Ruby
 - Python 3 only for the LaunchAgent manager
 - Xcode Command Line Tools (`swiftc`) only for the optional menu-bar control center
@@ -74,8 +74,11 @@ The default Unix socket is `/tmp/verge/verge-mihomo.sock`. If your installation 
    - `PRIMARY_PROFILE`: the Clash Verge profile name used for the primary branch.
    - `PRIMARY_SELECTOR_GROUP`: the selector group containing the pinned node.
    - `PRIMARY_NODE`: the exact pinned node name.
-   - `FALLBACK_PROFILE`: the profile supplying fallback candidates.
-   - `candidate_name_pattern`: a case-insensitive regular expression selecting eligible fallback nodes.
+   - `FALLBACK_PROFILE_A` and `FALLBACK_PROFILE_B`: the two quota-balanced fallback profiles.
+   - Each fallback's stable `id`, unique `node_prefix`, and three generated group names.
+   - `regions.patterns`: case-insensitive regular expressions classifying US and Singapore nodes; unmatched allowed nodes enter `other`.
+   - `regions.excluded_name_pattern`: nodes that must never enter any generated fallback group.
+   - `balance.deadband_gib` and `balance.emergency_reserve_gib`: churn prevention and survival-capacity controls.
 
 3. Confirm both profiles have already been downloaded by Clash Verge Rev. Then preview both decisions without touching Mihomo:
 
@@ -94,6 +97,7 @@ The default Unix socket is `/tmp/verge/verge-mihomo.sock`. If your installation 
 
    ```bash
    ./bin/mihomo-wifi-switcher apply --live
+   ./bin/mihomo-wifi-switcher quota
    ./bin/mihomo-wifi-switcher health
    ./bin/mihomo-wifi-switcher status
    ```
@@ -109,16 +113,24 @@ The default Unix socket is `/tmp/verge/verge-mihomo.sock`. If your installation 
 
 The installed LaunchAgent uses `RunAtLoad` and `KeepAlive`. It starts at login, remains alive while Clash Verge/Mihomo is still starting, and reconciles as soon as the Unix socket and API become ready.
 
+### Upgrading from the single-fallback configuration
+
+This release uses configuration schema v2 and intentionally does not guess how an old single `profiles.fallback` should map to two providers. Start from the current `config/config.example.json`, migrate the primary fields unchanged, add at least two entries under `profiles.fallbacks`, then configure `balance`, `regions`, and a unique prefix/group set for every provider. Run `dry-run`, `prepare`, and one verified `apply --live` before reinstalling or resuming the watcher.
+
 7. Install the optional, discoverable control center:
 
    ```bash
    ./bin/manage-control-center render > /tmp/mihomo-wifi-control-center.plist
+   ./bin/manage-control-center render-watchdog > /tmp/mihomo-wifi-control-center-watchdog.plist
    plutil -lint /tmp/mihomo-wifi-control-center.plist
+   plutil -lint /tmp/mihomo-wifi-control-center-watchdog.plist
    ./bin/manage-control-center install --live
    ./bin/mihomo-wifi-control status
    ```
 
-The menu-bar app is also installed with a Spotlight launcher named **Mihomo Wi-Fi Control Center**. Quitting the menu pauses automation and disables the watcher first. Reopening the control center only restores the UI; it does not resume automation.
+The menu-bar app is also installed with a Spotlight launcher named **Mihomo Wi-Fi Control Center**. Installation adds a separate UI-only watchdog: every 60 seconds it checks the control center's render receipt, restarts only that menu-bar process after 180 seconds of staleness, and enforces a 300-second restart cooldown. It never changes Mihomo, Wi-Fi policy, profiles, nodes, or operator mode. A user-hidden or disabled control center is an intentional stop boundary and is never reopened by the watchdog.
+
+Quitting the menu pauses automation and disables both the route watcher and the UI watchdog before hiding the control center. Reopening the control center only restores the UI and its self-heal monitor; it does not resume route automation. The `control_center.self_heal` object in `mihomo-wifi-control status` shows whether the UI watchdog is installed/loaded and its last recovery receipt.
 
 ## Manual takeover and actual runtime truth
 
@@ -203,10 +215,11 @@ persistent operator gate
   auto   -> bounded reconciliation
         |
         v
-runtime builder -----------------------------+
+runtime builder --------------------------------+
   primary cached profile as routing base     |
-  + matching fallback proxy definitions      |
-  + three private selector groups             |
+  + two fallback profiles split by region     |
+  + excluded-region and non-node filtering    |
+  + one primary, six fallback, one active group|
         |                                      |
         v                                      |
 Clash Verge application-data SAFE path        |
@@ -215,7 +228,9 @@ Clash Verge application-data SAFE path        |
 Mihomo Unix-socket API <----------------------+
         |
         +-> select pinned primary node
-        |   or concurrently probe fallback candidates
+        |   or order providers by remaining quota
+        |   then try US -> Singapore -> other
+        |   and concurrently probe nodes in each group
         |
         +-> select logical branch
         +-> read back branch and node
@@ -223,14 +238,15 @@ Mihomo Unix-socket API <----------------------+
         +-> optional HTTP 204 through the local proxy
 ```
 
-The builder uses the cached primary profile as the routing base, copies only matching inline proxy definitions from the fallback profile, and rewrites proxy-bound rules to the generated active group. It does not copy subscription URLs into the runtime config.
+The builder uses the cached primary profile as the routing base, copies inline proxy definitions from each configured fallback profile, classifies them into region groups, excludes configured names before runtime, and rewrites proxy-bound rules to the generated active group. It does not copy subscription URLs into the runtime config.
 
 Generated group names are configurable, but the defaults are intentionally unlikely to collide:
 
 ```text
 __WIFI_SWITCH_ACTIVE__
 __WIFI_SWITCH_PRIMARY__
-__WIFI_SWITCH_FALLBACK__
+__WIFI_SWITCH_A_US__ / __WIFI_SWITCH_A_SG__ / __WIFI_SWITCH_A_OTHER__
+__WIFI_SWITCH_B_US__ / __WIFI_SWITCH_B_SG__ / __WIFI_SWITCH_B_OTHER__
 ```
 
 ## Cold-start behavior
@@ -246,7 +262,9 @@ It also reconciles when:
 - the active branch drifts from the expected branch;
 - the pinned primary node drifts;
 - a selected fallback node disappears from its group; or
-- cached source profiles become newer than the generated runtime manifest.
+- cached source profiles become newer than the generated runtime manifest;
+- quota metadata changes; or
+- the periodic end-to-end health check fails.
 
 This separation matters: “the process started” is not the same as “traffic is on the expected route.” Use `health` for the latter.
 
@@ -269,16 +287,27 @@ The script runs as your user. Audit it before enabling it. Do not point this opt
 - `runtime.core_binary` can be set if automatic discovery does not find `verge-mihomo`.
 - `probe.require_http_204` adds an end-to-end request through `mixed-port`. Set it to `false` only if the probe endpoint is unavailable in your environment.
 - `watch.failure_cooldown_seconds` controls the minimum delay before another failed identity may be retried.
+- `watch.failure_backoff_seconds` may define escalating retry delays, for example `30`, `120`, then `300` seconds.
 - `watch.max_consecutive_failures` controls when repeated failure opens the circuit breaker and enters manual hold.
+- `balance.metric` is currently `remaining`: total bytes minus upload and download bytes.
+- `balance.deadband_gib` keeps the current provider when its remaining quota is within the configured gap of the leader, avoiding small-change oscillation.
+- `balance.emergency_reserve_gib` removes a low-reserve provider from normal balancing while retaining it for real-probe emergency rescue until exhausted or expired.
+- `profiles.fallbacks[].quota_cycle.next_reset_at` is an optional operator-provided anchor, not a claim that the provider reported an exact reset timestamp. When `balance.reset_aware.enabled` is true, ordinary days still use remaining-quota balance; inside `deadband_reference_days` of either reset, the switcher prioritizes `(remaining - emergency reserve) / days until reset` so quota that will reset sooner is not unnecessarily stranded.
+- Standard `subscription-userinfo` usually exposes only upload, download, total, and expiry—not reset time. The switcher therefore persists fresh usage snapshots. A sufficiently large counter drop on a newer profile snapshot is recorded as `usage_drop_observed`, and the next monthly reset is projected from that observation. This is bounded to the first refresh date after reset, not second-level billing truth.
+- Quota metadata comes from Clash Verge's cached `profiles.yaml` fields `extra.upload`, `extra.download`, `extra.total`, `extra.expire`, and `updated`. The switcher never scrapes a provider dashboard.
+- Unknown or stale quota is fail-closed for normal balancing, but the provider may remain emergency-only if its cached profile exists and a node passes a real delay probe.
+- `regions.order` defines the region tiers. Provider order is evaluated inside each tier, so the default is preferred-provider US, alternate-provider US, preferred-provider Singapore, and so on.
+- `regions.excluded_name_pattern` is enforced by the builder. The example excludes Hong Kong as a demonstration; customize it for regions your applications cannot use.
 - `logging.include_node_names` defaults to `false`. Interactive `status` and `health` still show local node readback because that is necessary to verify actual routing.
 - The fallback matcher currently supports inline `proxies`. Proxy-provider-only profiles are not yet imported.
 
 ## Selection timing and known limitations
 
 - The watcher polls on the configured interval, but it does not benchmark nodes on every poll. It applies on network-identity change or detected runtime/policy drift.
-- The fallback branch concurrently probes only candidates matching `candidate_name_pattern` and selects the lowest successful delay. If every candidate times out, the apply fails; the tool does not silently fall back to an unmatched region or another profile.
-- A successfully selected fallback node is not periodically re-optimized merely because it becomes slower. A later identity change, wrapper loss, stale source profile, or selector drift triggers selection again.
-- Subscription quota/expiry awareness is not implemented. Unknown quota must not be inferred as healthy, and this project does not scrape provider dashboards or guess from a failed node probe.
+- For other Wi-Fi, the switcher normally orders providers by remaining quota with a deadband. Inside the configured pre-reset window it uses reset pressure while preserving an emergency reserve, then tries each configured region tier and provider in order. Within a branch it probes candidates concurrently and uses the fastest reachable node.
+- Node stickiness retains the current node when it is within both the configured absolute delay and ratio of the fastest result. This limits needless selector churn.
+- If every candidate in every allowed region times out, the apply fails and restores the selector snapshot. It never enters an excluded region.
+- A timeout is node-health evidence, not quota evidence. Quota and node reachability remain separate signals.
 - The circuit breaker limits repeated automation damage, but it cannot make an unavailable subscription usable. It deliberately hands control back to the operator.
 - The runtime builder currently imports inline fallback `proxies`; proxy-provider-only profiles remain unsupported.
 
@@ -321,7 +350,7 @@ The tests use only synthetic profiles and documentation-only IP ranges:
 ./tests/run-all.sh
 ```
 
-They cover dry-run policy and fail-closed behavior, runtime-config construction, live API readback, persistent manual takeover, failed-resume rollback, circuit-breaker behavior, LaunchAgent/control-center rendering, Swift type checking, and release-safety checks. They do not claim compatibility with every subscription schema or replace a physical Wi-Fi transition test on your Mac.
+They cover dry-run policy and fail-closed behavior, multi-provider runtime construction, excluded-region filtering, remaining-quota balance and deadband behavior, US/Singapore/other failover, all-timeout rollback, live API readback, persistent manual takeover, failed-resume rollback, circuit-breaker behavior, LaunchAgent/control-center rendering, UI-watchdog cooldown and intentional-stop boundaries, Swift type checking, and release-safety checks. They do not claim compatibility with every subscription schema or replace a physical Wi-Fi transition test on your Mac.
 
 ## Privacy checklist before publishing a fork
 

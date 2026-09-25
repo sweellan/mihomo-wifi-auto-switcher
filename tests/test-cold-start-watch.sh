@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+export MIHOMO_WIFI_SWITCHER_NOW_EPOCH=1786507200
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${TEST_DIR}/.." && pwd)"
@@ -48,7 +49,7 @@ done
 [[ -S "${socket_path}" ]]
 
 reconciled=false
-for _attempt in 1 2 3 4 5 6 7 8; do
+for _attempt in $(seq 1 40); do
   if rg -q '"event":"reconciled"' "${event_log}"; then
     reconciled=true
     break

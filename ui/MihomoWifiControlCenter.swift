@@ -5,12 +5,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let controlBin = ProcessInfo.processInfo.environment["MIHOMO_WIFI_CONTROL_BIN"] ?? ""
     private let configPath = ProcessInfo.processInfo.environment["MIHOMO_WIFI_SWITCHER_CONFIG"] ?? ""
+    private let renderReceipt = ProcessInfo.processInfo.environment["MIHOMO_WIFI_RENDER_RECEIPT"] ?? ""
     private var lastStatusText = ""
     private var timer: Timer?
     private var busy = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem.button?.title = "VPN …"
+        writeRenderReceipt(state: "loading")
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.refresh()
@@ -55,6 +57,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dictionary?[key] as? Int
     }
 
+    private func double(_ dictionary: [String: Any]?, _ key: String) -> Double? {
+        if let value = dictionary?[key] as? Double { return value }
+        if let value = dictionary?[key] as? Int { return Double(value) }
+        return nil
+    }
+
     @objc private func refresh() {
         guard !busy else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -96,8 +104,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let modeText = mode == "manual" ? "Manual hold (automation paused)" : "Automatic Wi-Fi policy"
         menu.addItem(disabledItem("Mode: \(modeText)"))
         menu.addItem(disabledItem("Network class: \(string(identity, "classification") ?? "unresolved")"))
+        menu.addItem(disabledItem("Actual profile: \(string(truth, "actual_profile") ?? "unavailable")"))
+        menu.addItem(disabledItem("Actual provider: \(string(truth, "actual_provider_id") ?? "primary / unavailable")"))
+        menu.addItem(disabledItem("Actual region: \(string(truth, "actual_region") ?? "primary / unavailable")"))
         menu.addItem(disabledItem("Actual branch: \(string(truth, "actual_branch") ?? "unavailable")"))
         menu.addItem(disabledItem("Actual node: \(string(truth, "actual_node") ?? "unavailable")"))
+        if let quota = truth?["quota"] as? [String: Any] {
+            menu.addItem(disabledItem("Quota preference: \(string(quota, "preferred_provider_id") ?? "unavailable")"))
+            if let providers = quota["providers"] as? [[String: Any]] {
+                for provider in providers {
+                    let id = string(provider, "id") ?? "provider"
+                    let quotaInfo = provider["quota"] as? [String: Any]
+                    let remaining = double(quotaInfo, "remaining_gib")
+                    let fresh = bool(quotaInfo, "fresh") ?? false
+                    let value = remaining.map { String(format: "%.2f GiB", $0) } ?? "unknown"
+                    menu.addItem(disabledItem("Quota \(id): \(value) / \(fresh ? "fresh" : "stale or unknown")"))
+                }
+            }
+        }
         menu.addItem(disabledItem("Truth: \(string(truth, "source") ?? "unavailable") / \(string(truth, "confidence") ?? "unavailable")"))
         if let failures = int(watch, "consecutive_failures"), failures > 0 {
             menu.addItem(disabledItem("Consecutive failures: \(failures)"))
@@ -131,6 +155,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(quitItem)
         menu.addItem(disabledItem("Reopen from Spotlight: Mihomo Wi-Fi Control Center"))
         statusItem.menu = menu
+        writeRenderReceipt(
+            state: "rendered",
+            details: [
+                "operator_mode": mode,
+                "actual_branch": string(truth, "actual_branch") ?? NSNull(),
+                "actual_node": string(truth, "actual_node") ?? NSNull()
+            ]
+        )
     }
 
     private func disabledItem(_ title: String) -> NSMenuItem {
@@ -147,6 +179,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshItem.target = self
         menu.addItem(refreshItem)
         statusItem.menu = menu
+        writeRenderReceipt(
+            state: "error_rendered",
+            details: ["message": message.isEmpty ? "Actual status unavailable" : message]
+        )
+    }
+
+    private func writeRenderReceipt(state: String, details: [String: Any] = [:]) {
+        guard !renderReceipt.isEmpty else { return }
+        var payload = details
+        payload["schema"] = "mihomo-wifi-control-center-render/v1"
+        payload["rendered_at"] = ISO8601DateFormatter().string(from: Date())
+        payload["state"] = state
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) else {
+            return
+        }
+        let url = URL(fileURLWithPath: renderReceipt)
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: renderReceipt
+            )
+        } catch {
+            // The menu must remain usable even when optional local observability
+            // cannot be persisted.
+        }
     }
 
     private func perform(_ command: String, live: Bool = false, terminateAfterSuccess: Bool = false) {
